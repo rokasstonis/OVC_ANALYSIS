@@ -1,0 +1,4 @@
+sorter_output = '/home/rokas/Documents/Ephys/2025-04-02_001/sorted/kilosort4/sorter_output'
+sleap_output = 'smb://ceph-gw02.hpc.swc.ucl.ac.uk/branco/Rokas/Ephys/Results/Behaviour/2025-04-02_001/sleap_predictions'
+raw_data = 'smb://ceph-gw02.hpc.swc.ucl.ac.uk/aeon/test2/scratchpad/Rokas/020426/2026-04-02T083238Z/NeuropixelsV2'
+#raw directory with the harp timestamp csv files
