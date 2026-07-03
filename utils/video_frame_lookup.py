@@ -200,15 +200,15 @@ def frame_index_for_path(video_data_table: pd.DataFrame, saved_path: str) -> int
     if path_rows.empty:
         raise ValueError(f"No rows found for path {saved_path}")
 
-    first_frame_value = pd.to_numeric(path_rows[frame_column], errors="coerce").dropna().min()
-    if pd.isna(first_frame_value):
-        raise ValueError(f"Could not determine first frame for path {saved_path}")
+    # first_frame_value = pd.to_numeric(path_rows[frame_column], errors="coerce").dropna().min()
+    # if pd.isna(first_frame_value):
+    #     raise ValueError(f"Could not determine first frame for path {saved_path}")
 
     absolute_frame_value = pd.to_numeric(path_rows[frame_column].iloc[0], errors="coerce")
     if pd.isna(absolute_frame_value):
         raise ValueError(f"Could not read frame value for path {saved_path}")
 
-    return int(absolute_frame_value - first_frame_value)
+    return absolute_frame_value #int(absolute_frame_value - first_frame_value)
 
 
 def read_frame(video_path: str | Path, frame_index: int) -> np.ndarray:

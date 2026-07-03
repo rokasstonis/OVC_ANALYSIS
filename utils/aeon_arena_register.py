@@ -144,7 +144,7 @@ def _circle_callback(event, x, y, flags, state: _DrawState):
 COLORS = {
     'Shelter': (60, 20, 220),   # Crimson red  (BGR)
     'Object':  (255, 218, 3),  # Sunflower Yellow
-    'arena':   (255, 255, 255),   # White
+    'arena':   (34, 139, 34),   # Forest Green
     'preview': (200, 200, 200),
 }
 
@@ -280,7 +280,7 @@ class AEONArenaRegister:
         df = pd.read_csv(self.csv_path)
         if self.ts_col not in df.columns:
             # try a fuzzy match
-            candidates = [c for c in df.columns if 'time' in c.lower() or 'ts' in c.lower()]
+            candidates = [c for c in df.columns if 'Seconds' in c.lower() or 'ts' in c.lower()]
             if not candidates:
                 raise ValueError(
                     f'Column "{self.ts_col}" not found in CSV. '
@@ -445,18 +445,89 @@ class AEONArenaRegister:
         choices = self.identity_choices
         prompt = '  Identity [' + '/'.join(
             f'{i+1}={c}' for i, c in enumerate(choices)) + ']: '
-        while True:
-            raw = input(prompt).strip()
-            if raw.isdigit() and 1 <= int(raw) <= len(choices):
-                return choices[int(raw) - 1]
-            for c in choices:
-                if raw.lower() == c.lower():
-                    return c
-            print(f'  Please enter one of: {", ".join(choices)} or its number')
+        if sys.stdin is not None and sys.stdin.isatty():
+            while True:
+                raw = input(prompt).strip()
+                if raw.isdigit() and 1 <= int(raw) <= len(choices):
+                    return choices[int(raw) - 1]
+                for c in choices:
+                    if raw.lower() == c.lower():
+                        return c
+                print(f'  Please enter one of: {", ".join(choices)} or its number')
+
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+        except ImportError as exc:
+            raise RuntimeError(
+                'Interactive stdin is unavailable and tkinter is not installed. '
+                'Run from a terminal or install tkinter support.'
+            ) from exc
+
+        selection = {'value': choices[0]}
+        dialog = tk.Tk()
+        dialog.title('Select identity')
+        dialog.geometry('320x140')
+        dialog.resizable(False, False)
+
+        tk.Label(dialog, text='Choose object identity:').pack(anchor='w', padx=12, pady=(12, 6))
+        combo = ttk.Combobox(dialog, values=choices, state='readonly')
+        combo.pack(fill='x', padx=12)
+        combo.current(0)
+
+        def accept() -> None:
+            selection['value'] = combo.get() or choices[0]
+            dialog.destroy()
+
+        button_frame = tk.Frame(dialog)
+        button_frame.pack(fill='x', padx=12, pady=12)
+        tk.Button(button_frame, text='OK', command=accept).pack(side='right')
+        tk.Button(button_frame, text='Cancel', command=dialog.destroy).pack(side='right', padx=(0, 8))
+
+        dialog.bind('<Return>', lambda event: accept())
+        dialog.mainloop()
+        return selection['value']
 
     def _prompt_label(self, identity: str) -> str:
-        raw = input(f'  Label (default: {identity}): ').strip()
-        return raw if raw else identity
+        prompt = f'  Label (default: {identity}): '
+        if sys.stdin is not None and sys.stdin.isatty():
+            raw = input(prompt).strip()
+            return raw if raw else identity
+
+        try:
+            import tkinter as tk
+        except ImportError as exc:
+            raise RuntimeError(
+                'Interactive stdin is unavailable and tkinter is not installed. '
+                'Run from a terminal or install tkinter support.'
+            ) from exc
+
+        result = {'value': identity}
+        dialog = tk.Tk()
+        dialog.title('Enter label')
+        dialog.geometry('360x150')
+        dialog.resizable(False, False)
+
+        tk.Label(dialog, text='Label for the selected object:').pack(anchor='w', padx=12, pady=(12, 6))
+        entry = tk.Entry(dialog)
+        entry.pack(fill='x', padx=12)
+        entry.insert(0, identity)
+        entry.select_range(0, tk.END)
+        entry.focus_set()
+
+        def accept() -> None:
+            raw = entry.get().strip()
+            result['value'] = raw if raw else identity
+            dialog.destroy()
+
+        button_frame = tk.Frame(dialog)
+        button_frame.pack(fill='x', padx=12, pady=12)
+        tk.Button(button_frame, text='OK', command=accept).pack(side='right')
+        tk.Button(button_frame, text='Cancel', command=dialog.destroy).pack(side='right', padx=(0, 8))
+
+        dialog.bind('<Return>', lambda event: accept())
+        dialog.mainloop()
+        return result['value']
 
 
 # ─── CLI ──────────────────────────────────────────────────────────────────────
@@ -490,3 +561,7 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+# TODO: make the rectangle selection based on two points instead of click and drag rectangle;
+# Change the logic of the annotation - currently the annotation starts with the message start but maybe it would be worth implementing to wait for the maintenance to end - would not work for this session. 
+# TODO: Cross-check the the saved frame number with the actual frame number of the video.
