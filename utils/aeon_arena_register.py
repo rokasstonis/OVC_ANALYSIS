@@ -10,10 +10,11 @@ AEON/DataJoint context:
   - Reads a CSV of timestamped annotations and lets the user pick
     which timestamps to annotate
   - First annotated frame: user draws the arena circle
-  - All frames: user draws bounding rectangles around objects and
-    labels them as 'Shelter' or 'Object'
-  - Output: JSON file with arena boundary + per-object pixel coords,
-    compatible with downstream SLEAP / Neuropixels analysis
+  - All frames: user draws polygons around objects and labels them
+    as 'Shelter' or 'Object'
+  - Output: JSON file with arena boundary + per‑object polygon
+    coordinates (plus bounding boxes), compatible with downstream
+    SLEAP / Neuropixels analysis
 
 Usage
 ─────
@@ -32,9 +33,9 @@ Usage
 Controls (printed at runtime)
 ─────────────────────────────
   Arena frame  : drag to draw circle (centre + radius)
-  Object frames: drag to draw bounding box, then type label in terminal
+  Object frames: click to add polygon vertices; [ENTER] finalise
   [ENTER]      : confirm current annotation and move to next timestamp
-  [d]          : delete last annotation on current frame
+  [d]          : delete last vertex on current polygon
   [s]          : skip this timestamp
   [q]          : quit and save what has been collected so far
 """
@@ -69,8 +70,8 @@ class ArenaBoundary:
 class ObjectAnnotation:
     identity: str          # 'Shelter' | 'Object'
     label: str             # user-supplied name, e.g. 'Shelter A'
-    x: int                 # top-left x
-    y: int                 # top-left y
+    x: int                 # top‑left x of bounding box (derived from polygon)
+    y: int                 # top‑left y
     w: int                 # width
     h: int                 # height
     cx: int                # bbox centre x
@@ -78,6 +79,7 @@ class ObjectAnnotation:
     frame_index: int
     _frame: int
     timestamp_s: float
+    polygon: list[tuple[int, int]] = field(default_factory=list)  # vertices in image coords
 
 
 @dataclass
@@ -105,7 +107,6 @@ class AEONArenaRegistration:
 # ─── Drawing state ────────────────────────────────────────────────────────────
 
 class _DrawState:
-    """Shared mutable state passed through OpenCV mouse callbacks."""
     def __init__(self):
         self.reset()
 
@@ -113,11 +114,21 @@ class _DrawState:
         self.drawing = False
         self.start: tuple[int, int] = (0, 0)
         self.end:   tuple[int, int] = (0, 0)
-        self.done   = False          # user released mouse → shape is final
-        self.confirmed = False       # user pressed ENTER
-        self.deleted = False         # user pressed 'd'
-        self.skipped = False         # user pressed 's'
+        self.done   = False
+        self.confirmed = False
+        self.deleted = False
+        self.skipped = False
         self.quit    = False
+        self.points: list[tuple[int, int]] = []
+
+        # Navigation state
+        self.current_frame_idx = 0
+        self.current_timestamp = 0.0
+        self.base_frame_idx = 0
+        self.base_timestamp = 0.0
+
+        # polygon‑specific
+        self.points: list[tuple[int, int]] = []
 
 
 def _rect_callback(event, x, y, flags, state: _DrawState):
@@ -139,11 +150,18 @@ def _circle_callback(event, x, y, flags, state: _DrawState):
     _rect_callback(event, x, y, flags, state)   # reuse drag logic
 
 
+def _polygon_callback(event, x, y, flags, state: _DrawState):
+    """Left‑click to add a vertex to the current polygon."""
+    if event == cv2.EVENT_LBUTTONDOWN:
+        state.points.append((x, y))
+        state.done = False   # polygon is not yet finalised
+
+
 # ─── Rendering helpers ────────────────────────────────────────────────────────
 
 COLORS = {
     'Shelter': (60, 20, 220),   # Crimson red  (BGR)
-    'Object':  (255, 218, 3),  # Sunflower Yellow
+    'Object':  (255, 218, 3),   # Sunflower Yellow
     'arena':   (34, 139, 34),   # Forest Green
     'preview': (200, 200, 200),
 }
@@ -166,11 +184,24 @@ def _draw_annotations_on(img: np.ndarray,
         if ann.timestamp_s != current_ts:
             continue
         c = COLORS.get(ann.identity, (128, 128, 128))
-        cv2.rectangle(out, (ann.x, ann.y), (ann.x + ann.w, ann.y + ann.h), c, 2)
-        label_bg_pt2 = (ann.x + 6 * len(ann.label) + 4, ann.y + 16)
-        cv2.rectangle(out, (ann.x, ann.y), label_bg_pt2, c, -1)
-        cv2.putText(out, ann.label, (ann.x + 2, ann.y + 12),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
+        # Draw polygon if available, otherwise fall back to bbox (backward compatibility)
+        if ann.polygon:
+            pts = np.array(ann.polygon, dtype=np.int32).reshape((-1, 1, 2))
+            cv2.polylines(out, [pts], True, c, 2, lineType=cv2.LINE_AA)
+            # Draw label near the top‑left corner of the bounding box
+            label_x, label_y = ann.x, ann.y - 6
+            if label_y < 0:
+                label_y = ann.y + 12
+            cv2.rectangle(out, (ann.x, ann.y), (ann.x + 6 * len(ann.label) + 4, ann.y + 16), c, -1)
+            cv2.putText(out, ann.label, (ann.x + 2, ann.y + 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
+        else:
+            # Legacy rectangle drawing
+            cv2.rectangle(out, (ann.x, ann.y), (ann.x + ann.w, ann.y + ann.h), c, 2)
+            label_bg_pt2 = (ann.x + 6 * len(ann.label) + 4, ann.y + 16)
+            cv2.rectangle(out, (ann.x, ann.y), label_bg_pt2, c, -1)
+            cv2.putText(out, ann.label, (ann.x + 2, ann.y + 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1, cv2.LINE_AA)
     return out
 
 
@@ -241,7 +272,7 @@ class AEONArenaRegister:
         self._fps = self._cap.get(cv2.CAP_PROP_FPS) or 30.0
 
         print(f'\n{"─"*60}')
-        print(f'  AEON Arena Registration')
+        print(f'  AEON Arena Registration (Polygon mode)')
         print(f'  Video : {self.video_path.name}')
         print(f'  Frames: {int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))}  FPS: {self._fps:.1f}')
         print(f'  Timestamps to annotate: {len(timestamps)}')
@@ -262,7 +293,7 @@ class AEONArenaRegister:
                     break
                 is_first = False
 
-            print('  → Draw OBJECTS: drag boxes, label each. [ENTER]=next frame  [s]=skip  [q]=quit')
+            print('  → Draw OBJECTS: click to add polygon vertices. [ENTER]=finalise polygon, [d]=delete last vertex, [s]=skip frame, [q]=quit')
             cancelled = self._annotate_objects(frame, ts)
             if cancelled:
                 break
@@ -352,93 +383,155 @@ class AEONArenaRegister:
             if key == ord('r'):
                 state.reset()
 
-    # ── internal: object boxes ────────────────────────────────────────────────
+    # ── internal: object polygons ──────────────────────────────────────────────
 
     def _annotate_objects(self, frame: np.ndarray, ts: float) -> bool:
         """
-        Lets the user draw successive bounding boxes on the frame.
-        After each box the terminal prompts for identity + label.
+        Lets the user draw polygons on the frame.
+        After each polygon (Enter) the terminal prompts for identity + label.
+        Navigation: a/d (1 frame), A/D (5 frames).
         Returns True if user quit.
         """
         state = _DrawState()
-        win = 'AEON - Objects (drag box, ENTER to label, d=delete last, s=skip, q=quit)'
+        win = 'AEON - Objects (click vertices, ENTER finalise, a/d navigate, s skip, q quit)'
+
+        # Initialise navigation state from the CSV timestamp
+        base_frame_idx = int(ts * self._fps)
+        state.current_frame_idx = base_frame_idx
+        state.base_frame_idx = base_frame_idx
+        state.current_timestamp = ts
+        state.base_timestamp = ts
 
         help_lines = [
-            'Drag box around object, then press ENTER to label it',
-            '[d] delete last   [s] skip frame   [q] quit & save',
+            'Click to add polygon vertices; ENTER to finalise',
+            'a/d 1 frame   |   A/D 5 frames',
+            '[d] delete last vertex   [s] skip frame   [q] quit'
         ]
+
         frame_objects: list[ObjectAnnotation] = []
 
-        _open_window(win, frame, _rect_callback, state)
+        def get_frame(idx: int) -> np.ndarray | None:
+            self._cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ret, f = self._cap.read()
+            return f if ret else None
+
+        # Set mouse callback once
+        _open_window(win, frame, _polygon_callback, state)
 
         while True:
-            display = _draw_annotations_on(frame, self.registration.arena_boundary,
-                                            self.registration.objects + frame_objects, ts)
-            display = _overlay_help(display, help_lines)
-            display = _overlay_help(display,
-                [f'  Objects this frame: {len(frame_objects)}'] + [''] * 2)
+            # Load frame at current navigation position
+            current_frame = get_frame(state.current_frame_idx)
+            if current_frame is None:
+                print(f'  [!] Cannot read frame {state.current_frame_idx}, staying')
+                continue
 
-            if state.drawing or state.done:
-                x0, y0 = min(state.start[0], state.end[0]), min(state.start[1], state.end[1])
-                x1, y1 = max(state.start[0], state.end[0]), max(state.start[1], state.end[1])
-                color = COLORS['preview'] if state.drawing else (100, 220, 100)
-                cv2.rectangle(display, (x0, y0), (x1, y1), color, 2)
+            # Build display with all saved annotations + current polygon
+            display = _draw_annotations_on(
+                current_frame,
+                self.registration.arena_boundary,
+                self.registration.objects + frame_objects,
+                state.current_timestamp
+            )
+            display = _overlay_help(display, help_lines)
+
+            # Show current frame/timestamp on image
+            cv2.putText(
+                display,
+                f'Frame {state.current_frame_idx}  t={state.current_timestamp:.3f}s  (base: {ts:.3f}s)',
+                (8, display.shape[0] - 12),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA
+            )
+
+            # Draw current polygon (vertices + lines)
+            if len(state.points) > 0:
+                pts = np.array(state.points, dtype=np.int32).reshape((-1, 1, 2))
+                if len(state.points) > 1:
+                    cv2.polylines(display, [pts], False, COLORS['preview'], 2, lineType=cv2.LINE_AA)
+                for p in state.points:
+                    cv2.circle(display, p, 3, COLORS['preview'], -1)
 
             cv2.imshow(win, display)
             key = cv2.waitKey(10) & 0xFF
 
+            # --- Debug: print key code ---
+            if key != 255:
+                print(f'  [debug] key pressed: {key} (char: {chr(key) if 32 <= key <= 126 else "?"})')
+
+            # --- Navigation: a/d for 1 frame, A/D for 5 frames ---
+            step = 0
+            if key == ord('a'):       # back 1
+                step = -1
+            elif key == ord('d'):     # forward 1
+                step = 1
+            elif key == ord('A'):     # back 5 (shift+a)
+                step = -5
+            elif key == ord('D'):     # forward 5 (shift+d)
+                step = 5
+
+            if step != 0:
+                new_idx = state.current_frame_idx + step
+                total_frames = int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                if 0 <= new_idx < total_frames:
+                    state.current_frame_idx = new_idx
+                    state.current_timestamp = new_idx / self._fps
+                    state.points.clear()   # clear current polygon when navigating
+                    print(f'  [↕] Navigated to frame {new_idx} (t={state.current_timestamp:.3f}s)')
+                else:
+                    print(f'  [!] Cannot go beyond frame range (0 – {total_frames-1})')
+                continue   # re‑draw with new frame
+
+            # --- Quit ---
             if key == ord('q'):
                 self.registration.objects.extend(frame_objects)
                 cv2.destroyWindow(win)
                 return True
 
+            # --- Skip frame (save whatever is drawn) ---
             if key == ord('s'):
                 self.registration.objects.extend(frame_objects)
-                print(f'  [–] Skipped (kept {len(frame_objects)} objects from this frame)')
+                print(f'  [–] Skipped (kept {len(frame_objects)} polygons from frame {state.current_frame_idx})')
                 cv2.destroyWindow(win)
                 return False
 
-            if key == ord('d'):
-                if frame_objects:
-                    removed = frame_objects.pop()
-                    print(f'  [d] Deleted: {removed.label}')
-                    state.reset()
+            # --- Delete last vertex of current polygon ---
+            if key == ord('d') and not (key == ord('D')):  # avoid conflict with navigation
+                if state.points:
+                    removed = state.points.pop()
+                    print(f'  [d] Deleted vertex {removed}')
+                else:
+                    print('  [d] No vertices to delete')
 
-            if key == 13 and state.done:  # ENTER – prompt for identity
-                x0 = min(state.start[0], state.end[0])
-                y0 = min(state.start[1], state.end[1])
-                x1 = max(state.start[0], state.end[0])
-                y1 = max(state.start[1], state.end[1])
-                w, h = x1 - x0, y1 - y0
-                if w < 4 or h < 4:
-                    print('  [!] Box too small — try again')
-                    state.reset()
+            # --- Finalise polygon (ENTER) ---
+            if key == 13:  # ENTER
+                if len(state.points) < 3:
+                    print('  [!] Need at least 3 vertices for a polygon. Add more points.')
                     continue
 
+                # Compute bounding box from polygon vertices
+                xs = [p[0] for p in state.points]
+                ys = [p[1] for p in state.points]
+                x0, x1 = min(xs), max(xs)
+                y0, y1 = min(ys), max(ys)
+                w, h = x1 - x0, y1 - y0
+                cx, cy = x0 + w // 2, y0 + h // 2
+
                 identity = self._prompt_identity()
-                label    = self._prompt_label(identity)
-                frame_idx = int(ts * self._fps)
+                label = self._prompt_label(identity)
+
                 ann = ObjectAnnotation(
                     identity=identity,
                     label=label,
                     x=x0, y=y0, w=w, h=h,
-                    cx=x0 + w // 2, cy=y0 + h // 2,
-                    frame_index=frame_idx,
-                    _frame=frame_idx,
-                    timestamp_s=ts,
+                    cx=cx, cy=cy,
+                    frame_index=state.current_frame_idx,          # use navigated frame
+                    _frame=state.current_frame_idx,
+                    timestamp_s=state.current_timestamp,          # use navigated timestamp
+                    polygon=state.points.copy(),
                 )
                 frame_objects.append(ann)
-                print(f'  [✓] {label} ({identity}) saved at '
-                      f'bbox=({x0},{y0},{w},{h}) centre=({ann.cx},{ann.cy})')
-                state.reset()
-
-            # ENTER with no box drawn → move to next timestamp
-            if key == 13 and not state.done and not state.drawing:
-                self.registration.objects.extend(frame_objects)
-                print(f'  [→] Frame done. {len(frame_objects)} object(s) saved.')
-                cv2.destroyWindow(win)
-                return False
-
+                print(f'  [✓] {label} ({identity}) saved at frame {state.current_frame_idx} '
+                    f'(t={state.current_timestamp:.3f}s) with {len(state.points)} vertices')
+                state.points.clear()  # ready for next polygon
     # ── terminal prompts ──────────────────────────────────────────────────────
 
     def _prompt_identity(self) -> str:
@@ -534,7 +627,7 @@ class AEONArenaRegister:
 
 def _parse_args():
     p = argparse.ArgumentParser(
-        description='Interactive AEON arena object & boundary registration'
+        description='Interactive AEON arena object & boundary registration (polygon mode)'
     )
     p.add_argument('--video',   required=True, help='Path to video file')
     p.add_argument('--csv',     required=True, help='Path to timestamped annotations CSV')
@@ -562,6 +655,7 @@ def main():
 if __name__ == '__main__':
     main()
 
-# TODO: make the rectangle selection based on two points instead of click and drag rectangle;
+
+# TODO: fix the indexing issue, it starts from the 0 the correct video now I believe!
 # Change the logic of the annotation - currently the annotation starts with the message start but maybe it would be worth implementing to wait for the maintenance to end - would not work for this session. 
 # TODO: Cross-check the the saved frame number with the actual frame number of the video.
