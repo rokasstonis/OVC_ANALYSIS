@@ -59,7 +59,7 @@ def main():
 
     for annotation_index in selected_indices:
         annotation_row = select_annotation(annotation_table, annotation_index)
-        camera_row, video_row, saved_path, frame_index, frame = find_video_frame(
+        camera_row, video_row, saved_path, frame_index, frame, n_frame = find_video_frame(
             annotation_row=annotation_row,
             camera_table=camera_table,
             video_data_table=video_data_table,
@@ -76,7 +76,7 @@ def main():
             fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
             capture.release()
 
-            timestamp_s = frame_index / fps
+            timestamp_s = frame_index / fps #this is not correct, the time stamp should be recovered from the csv, not calculated.
             with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as temp_csv:
                 pd.DataFrame({'timestamp_s': [timestamp_s]}).to_csv(temp_csv.name, index=False)
                 temp_csv_path = Path(temp_csv.name)
@@ -89,7 +89,7 @@ def main():
             reg.run()
             reg.save(registration_output)
 
-        results.append((camera_row, video_row, saved_path, frame_index, frame))
+        results.append((camera_row, video_row, saved_path, frame_index, frame, n_frame))
 
     cv2.destroyAllWindows()
     return results

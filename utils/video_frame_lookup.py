@@ -252,7 +252,8 @@ def find_video_frame(annotation_row: pd.Series,
 
     saved_path = str(video_row[video_path_column])
     frame_index = frame_index_for_path(video_data_table, saved_path)
-    frame = read_frame(saved_path, frame_index)
+    n_frame = int(video_row[frame_column])
+    frame = read_frame(saved_path, n_frame)
 
     print(f"Selected annotation Seconds={annotation_seconds:.6f}")
     print(f"Closest CameraTop Seconds={camera_row[camera_seconds_column]}")
@@ -261,4 +262,4 @@ def find_video_frame(annotation_row: pd.Series,
     print(f"Video row frame={video_row[frame_column]}")
     print(f"Displayed frame index={frame_index}")
 
-    return camera_row, video_row, saved_path, frame_index, frame
+    return camera_row, video_row, saved_path, frame_index, frame, n_frame

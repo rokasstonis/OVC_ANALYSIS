@@ -657,5 +657,6 @@ if __name__ == '__main__':
 
 
 # TODO: fix the indexing issue, it starts from the 0 the correct video now I believe!
+# TODO: the wrong variable is noted into JSON for the annotated frame index.
 # Change the logic of the annotation - currently the annotation starts with the message start but maybe it would be worth implementing to wait for the maintenance to end - would not work for this session. 
 # TODO: Cross-check the the saved frame number with the actual frame number of the video.
