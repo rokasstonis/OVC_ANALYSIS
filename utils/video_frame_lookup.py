@@ -118,6 +118,7 @@ def prompt_for_annotation_indices(annotation_table: pd.DataFrame) -> list[int]:
         ) from exc
 
     selected_indices: list[int] = []
+    selected_messages: list[str] = []
 
     def parse_and_close() -> None:
         nonlocal selected_indices
@@ -216,7 +217,7 @@ def read_frame(video_path: str | Path, frame_index: int) -> np.ndarray:
     if not capture.isOpened():
         raise IOError(f"Cannot open video: {video_path}")
 
-    capture.set(cv2.CAP_PROP_POS_FRAMES, max(frame_index, 0))
+    capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
     success, frame = capture.read()
     capture.release()
     if not success:
@@ -229,11 +230,13 @@ def find_video_frame(annotation_row: pd.Series,
                      video_data_table: pd.DataFrame,
                      annotation_seconds_column: str = "Seconds") -> tuple[pd.Series, pd.Series, str, int, np.ndarray]:
     annotation_seconds = float(annotation_row[annotation_seconds_column])
+    annotation_string = str(annotation_row['Value.1'])
     camera_seconds_column = _resolve_column(camera_table, ["Seconds"])
     camera_timestamp_column = _resolve_column(camera_table, ["Value.ChunkData.Timestamp"])
 
     camera_row = _closest_row(camera_table, annotation_seconds, camera_seconds_column)
-    camera_timestamp = float(camera_row[camera_timestamp_column])
+    camera_timestamp = int(camera_row[camera_timestamp_column])
+    hw_timestamp = camera_timestamp
 
     video_timestamp_column = _resolve_column(
         video_data_table,
@@ -251,14 +254,16 @@ def find_video_frame(annotation_row: pd.Series,
     frame_column = _resolve_column(video_data_table, ["_frame"])
 
     saved_path = str(video_row[video_path_column])
-    frame_index = frame_index_for_path(video_data_table, saved_path)
-    frame = read_frame(saved_path, frame_index)
+    # frame_index = frame_index_for_path(video_data_table, saved_path)
+    n_frame = int(video_row[frame_column])
+    frame = read_frame(saved_path, n_frame)
+    frame_time = camera_row[camera_seconds_column]
 
     print(f"Selected annotation Seconds={annotation_seconds:.6f}")
-    print(f"Closest CameraTop Seconds={camera_row[camera_seconds_column]}")
+    print(f"Closest CameraTop Seconds={frame_time}")
     print(f"CameraTop timestamp={camera_timestamp}")
     print(f"Video row path={saved_path}")
-    print(f"Video row frame={video_row[frame_column]}")
-    print(f"Displayed frame index={frame_index}")
+    # print(f"Absolute frame index={frame_index}")
+    print(f"Displayed frame index={n_frame}")
 
-    return camera_row, video_row, saved_path, frame_index, frame
+    return camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, annotation_string #frame_index,

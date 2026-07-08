@@ -1,0 +1,400 @@
+{
+  "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T09-00-00.avi",
+  "frames": [
+    23431
+  ],
+  "arena_boundary": {
+    "cx": 712,
+    "cy": 544,
+    "radius": 503,
+    "frame_index": 23431,
+    "_frame": 23431,
+    "timestamp_s": 468.62
+  },
+  "objects": [
+    {
+      "identity": "Shelter",
+      "label": "Shelter - position 1",
+      "x": 539,
+      "y": 727,
+      "w": 110,
+      "h": 91,
+      "cx": 594,
+      "cy": 772,
+      "frame_index": 17620,
+      "_frame": 17620,
+      "timestamp_s": 352.4,
+      "polygon": [
+        [
+          562,
+          727
+        ],
+        [
+          649,
+          780
+        ],
+        [
+          624,
+          818
+        ],
+        [
+          539,
+          775
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T10-00-00.avi"
+    },
+    {
+      "identity": "Shelter",
+      "label": "Shelter - position 1, dark",
+      "x": 594,
+      "y": 720,
+      "w": 118,
+      "h": 95,
+      "cx": 653,
+      "cy": 767,
+      "frame_index": 11045,
+      "_frame": 11045,
+      "timestamp_s": 110.45,
+      "polygon": [
+        [
+          594,
+          771
+        ],
+        [
+          687,
+          720
+        ],
+        [
+          712,
+          761
+        ],
+        [
+          619,
+          815
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T11-00-00.avi"
+    },
+    {
+      "identity": "Shelter",
+      "label": "Shelter - position 2",
+      "x": 520,
+      "y": 284,
+      "w": 113,
+      "h": 89,
+      "cx": 576,
+      "cy": 328,
+      "frame_index": 107069,
+      "_frame": 107069,
+      "timestamp_s": 1070.69,
+      "polygon": [
+        [
+          633,
+          321
+        ],
+        [
+          544,
+          373
+        ],
+        [
+          520,
+          336
+        ],
+        [
+          610,
+          284
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T11-00-00.avi"
+    },
+    {
+      "identity": "Shelter",
+      "label": "Shelter - position 2, dark",
+      "x": 521,
+      "y": 286,
+      "w": 112,
+      "h": 88,
+      "cx": 577,
+      "cy": 330,
+      "frame_index": 79638,
+      "_frame": 79638,
+      "timestamp_s": 1592.76,
+      "polygon": [
+        [
+          633,
+          322
+        ],
+        [
+          542,
+          374
+        ],
+        [
+          521,
+          334
+        ],
+        [
+          610,
+          286
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T12-00-00.avi"
+    },
+    {
+      "identity": "Shelter",
+      "label": "Shelter - position 3",
+      "x": 940,
+      "y": 485,
+      "w": 49,
+      "h": 109,
+      "cx": 964,
+      "cy": 539,
+      "frame_index": 62406,
+      "_frame": 62406,
+      "timestamp_s": 1248.12,
+      "polygon": [
+        [
+          942,
+          485
+        ],
+        [
+          988,
+          488
+        ],
+        [
+          989,
+          594
+        ],
+        [
+          940,
+          593
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T13-00-00.avi"
+    },
+    {
+      "identity": "Shelter",
+      "label": "Shelter - position 3, dark",
+      "x": 940,
+      "y": 486,
+      "w": 47,
+      "h": 108,
+      "cx": 963,
+      "cy": 540,
+      "frame_index": 174522,
+      "_frame": 174522,
+      "timestamp_s": 3490.44,
+      "polygon": [
+        [
+          942,
+          486
+        ],
+        [
+          987,
+          489
+        ],
+        [
+          982,
+          588
+        ],
+        [
+          940,
+          594
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T13-00-00.avi"
+    },
+    {
+      "identity": "Object",
+      "label": "Object - position 1",
+      "x": 568,
+      "y": 744,
+      "w": 52,
+      "h": 48,
+      "cx": 594,
+      "cy": 768,
+      "frame_index": 104704,
+      "_frame": 104704,
+      "timestamp_s": 2094.08,
+      "polygon": [
+        [
+          584,
+          744
+        ],
+        [
+          620,
+          762
+        ],
+        [
+          604,
+          792
+        ],
+        [
+          568,
+          776
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T14-00-00.avi"
+    },
+    {
+      "identity": "Object",
+      "label": "Object - position 2",
+      "x": 549,
+      "y": 305,
+      "w": 53,
+      "h": 52,
+      "cx": 575,
+      "cy": 331,
+      "frame_index": 20423,
+      "_frame": 20423,
+      "timestamp_s": 408.46,
+      "polygon": [
+        [
+          602,
+          335
+        ],
+        [
+          571,
+          357
+        ],
+        [
+          549,
+          327
+        ],
+        [
+          582,
+          305
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T16-00-00.avi"
+    },
+    {
+      "identity": "Object",
+      "label": "Object - position 2, dark",
+      "x": 548,
+      "y": 304,
+      "w": 54,
+      "h": 52,
+      "cx": 575,
+      "cy": 330,
+      "frame_index": 124862,
+      "_frame": 124862,
+      "timestamp_s": 2497.24,
+      "polygon": [
+        [
+          602,
+          334
+        ],
+        [
+          569,
+          356
+        ],
+        [
+          548,
+          326
+        ],
+        [
+          580,
+          304
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T16-00-00.avi"
+    },
+    {
+      "identity": "Object",
+      "label": "Object - position 3",
+      "x": 955,
+      "y": 524,
+      "w": 40,
+      "h": 39,
+      "cx": 975,
+      "cy": 543,
+      "frame_index": 34766,
+      "_frame": 34766,
+      "timestamp_s": 695.32,
+      "polygon": [
+        [
+          956,
+          524
+        ],
+        [
+          994,
+          524
+        ],
+        [
+          995,
+          560
+        ],
+        [
+          955,
+          563
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T17-00-00.avi"
+    },
+    {
+      "identity": "Object",
+      "label": "Object - position 3, dark",
+      "x": 955,
+      "y": 522,
+      "w": 38,
+      "h": 40,
+      "cx": 974,
+      "cy": 542,
+      "frame_index": 125252,
+      "_frame": 125252,
+      "timestamp_s": 2505.04,
+      "polygon": [
+        [
+          956,
+          522
+        ],
+        [
+          993,
+          523
+        ],
+        [
+          993,
+          562
+        ],
+        [
+          955,
+          562
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T17-00-00.avi"
+    },
+    {
+      "identity": "Shelter",
+      "label": "Shelter - sleep",
+      "x": 637,
+      "y": 501,
+      "w": 51,
+      "h": 109,
+      "cx": 662,
+      "cy": 555,
+      "frame_index": 43849,
+      "_frame": 43849,
+      "timestamp_s": 876.98,
+      "polygon": [
+        [
+          637,
+          503
+        ],
+        [
+          678,
+          501
+        ],
+        [
+          688,
+          608
+        ],
+        [
+          646,
+          610
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/test2/Rokas/2026-04-02T092917Z/CameraTop/CameraTop_2026-04-02T18-00-00.avi"
+    }
+  ]
+}
