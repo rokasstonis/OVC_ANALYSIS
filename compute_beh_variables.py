@@ -78,9 +78,6 @@ def main():
             capture = cv2.VideoCapture(str(saved_path))
             capture.release()
 
-            # with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as temp_csv:
-            #     pd.DataFrame({'timestamp_s': [hw_timestamp]}).to_csv(temp_csv.name, index=False)
-            #     temp_csv_path = Path(temp_csv.name)
 
             args.registration_output_dir.mkdir(parents=True, exist_ok=True)
 
