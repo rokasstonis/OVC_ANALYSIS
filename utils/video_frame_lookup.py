@@ -118,6 +118,7 @@ def prompt_for_annotation_indices(annotation_table: pd.DataFrame) -> list[int]:
         ) from exc
 
     selected_indices: list[int] = []
+    selected_messages: list[str] = []
 
     def parse_and_close() -> None:
         nonlocal selected_indices
@@ -229,6 +230,7 @@ def find_video_frame(annotation_row: pd.Series,
                      video_data_table: pd.DataFrame,
                      annotation_seconds_column: str = "Seconds") -> tuple[pd.Series, pd.Series, str, int, np.ndarray]:
     annotation_seconds = float(annotation_row[annotation_seconds_column])
+    annotation_string = str(annotation_row['Value.1'])
     camera_seconds_column = _resolve_column(camera_table, ["Seconds"])
     camera_timestamp_column = _resolve_column(camera_table, ["Value.ChunkData.Timestamp"])
 
@@ -264,4 +266,4 @@ def find_video_frame(annotation_row: pd.Series,
     # print(f"Absolute frame index={frame_index}")
     print(f"Displayed frame index={n_frame}")
 
-    return camera_row, video_row, saved_path, frame, n_frame, hw_timestamp #frame_index,
+    return camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, annotation_string #frame_index,

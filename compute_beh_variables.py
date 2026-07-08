@@ -57,13 +57,15 @@ def main():
     selected_indices = args.annotation_index if args.annotation_index is not None else prompt_for_annotation_indices(annotation_table)
     results = []
 
+    master_reg = None
+
     for annotation_index in selected_indices:
         annotation_row = select_annotation(annotation_table, annotation_index)
-        camera_row, video_row, saved_path, frame, n_frame, hw_timestamp = find_video_frame(
+        camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, annotation_string = find_video_frame(
             annotation_row=annotation_row,
             camera_table=camera_table,
             video_data_table=video_data_table,
-        ) #frame_index,
+        ) 
 
         window_name = f"Annotation {annotation_index}: {Path(saved_path).name}"
         cv2.imshow(window_name, frame)
@@ -72,25 +74,38 @@ def main():
         cv2.destroyWindow(window_name)
 
         if args.annotate:
+            existing_boundary = master_reg.arena_boundary if master_reg is not None else None
             capture = cv2.VideoCapture(str(saved_path))
-            fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
             capture.release()
 
-            # timestamp_s = frame_index / fps #this is not correct, the time stamp should be recovered from the csv, not calculated.
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as temp_csv:
-                pd.DataFrame({'timestamp_s': [hw_timestamp]}).to_csv(temp_csv.name, index=False)
-                temp_csv_path = Path(temp_csv.name)
+            # with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as temp_csv:
+            #     pd.DataFrame({'timestamp_s': [hw_timestamp]}).to_csv(temp_csv.name, index=False)
+            #     temp_csv_path = Path(temp_csv.name)
 
             args.registration_output_dir.mkdir(parents=True, exist_ok=True)
-            registration_output = args.registration_output_dir / f"arena_registration_idx_{annotation_index}.json"
 
             print(f"Launching annotation UI for {saved_path} at frame {n_frame} (hw_timestamp={hw_timestamp})")
-            reg = AEONArenaRegister(video_path=saved_path, frames = [n_frame])
+            
+            reg = AEONArenaRegister(
+                video_path=saved_path,
+                frames=[n_frame],
+                arena_boundary=master_reg.arena_boundary if master_reg is not None else None,
+                annotation_info=annotation_string
+            )
             reg.run()
-            reg.save(registration_output)
+            
+            if master_reg is None:
+                master_reg = reg.registration
+            else:
+                # Append new objects
+                master_reg.objects.extend(reg.registration.objects)
 
         results.append((camera_row, video_row, saved_path, frame, n_frame, hw_timestamp)) #frame_index,
 
+    if master_reg is not None:
+        combined_output = args.registration_output_dir / "combined_registration.json"
+        master_reg.save(combined_output)
+        print(f"Saved combined registration with {len(master_reg.objects)} objects to {combined_output}")
     cv2.destroyAllWindows()
     return results
 

@@ -5,6 +5,7 @@ import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Optional, List
+import argparse
 
 import cv2
 import numpy as np
@@ -34,6 +35,7 @@ class ObjectAnnotation:
     _frame: int
     timestamp_s: float
     polygon: list[tuple[int, int]] = field(default_factory=list)
+    video_path: str = ""
 
 
 @dataclass
@@ -171,7 +173,11 @@ class AEONArenaRegister:
     identity_choices : list[str], optional
         Object identity options presented to the user.
     fps : float, optional
-        Frames per second of the video. If not provided, read from video.
+        Frames per second of the video.
+    arena_boundary : ArenaBoundary, optional
+        If provided, the arena boundary is considered already set and will not be drawn.
+    annotation_info : str, optional
+        Descriptive text (e.g., annotation index, timestamp, message) to display in window title.
     """
 
     IDENTITY_CHOICES = ['Shelter', 'Object']
@@ -180,24 +186,29 @@ class AEONArenaRegister:
                  video_path: str | Path,
                  frames: List[int],
                  identity_choices: list[str] | None = None,
-                 fps: float | None = None):
+                 fps: float | None = None,
+                 arena_boundary: Optional[ArenaBoundary] = None,
+                 annotation_info: str = ""):
 
         self.video_path = Path(video_path)
-        self.frames = sorted(frames)          # ensure order
+        self.frames = sorted(frames)
         self.identity_choices = identity_choices or self.IDENTITY_CHOICES
+        self._provided_arena_boundary = arena_boundary
+        self.annotation_info = annotation_info   # new
 
         self._cap: cv2.VideoCapture | None = None
-        self._fps = fps if fps is not None else 30.0   # will be updated when opening
+        self._fps = fps if fps is not None else 30.0
 
         self.registration = AEONArenaRegistration(
             video_path=str(self.video_path),
             frames=self.frames,
+            arena_boundary=arena_boundary,
         )
 
     # ── public API ────────────────────────────────────────────────────────────
 
     def run(self) -> AEONArenaRegistration:
-        """Step through each frame in `self.frames` and collect annotations."""
+        """Step through each frame and collect annotations."""
         if not self.frames:
             print('[!] No frames provided. Exiting.')
             return self.registration
@@ -213,12 +224,17 @@ class AEONArenaRegister:
         print(f'  Video : {self.video_path.name}')
         print(f'  Total frames: {total_frames}  FPS: {self._fps:.1f}')
         print(f'  Frames to annotate: {len(self.frames)}')
+        if self.registration.arena_boundary is not None:
+            print('  [i] Using provided arena boundary – skipping arena drawing')
+        if self.annotation_info:
+            print(f'  Info: {self.annotation_info}')
         print(f'{"─"*60}\n')
 
-        is_first = True
+        arena_already_set = self.registration.arena_boundary is not None
+
         for i, frame_idx in enumerate(self.frames):
             if frame_idx < 0 or frame_idx >= total_frames:
-                print(f'  [!] Frame {frame_idx} out of range [0, {total_frames-1}] — skipping')
+                print(f'  [!] Frame {frame_idx} out of range — skipping')
                 continue
 
             print(f'\n[{i+1}/{len(self.frames)}] Frame {frame_idx}')
@@ -227,12 +243,12 @@ class AEONArenaRegister:
                 print(f'  [!] Could not read frame {frame_idx} — skipping')
                 continue
 
-            if is_first:
+            if not arena_already_set:
                 print('  → Draw ARENA BOUNDARY: drag to define the circle')
                 cancelled = self._annotate_arena(frame, frame_idx)
                 if cancelled:
                     break
-                is_first = False
+                arena_already_set = True
 
             print('  → Draw OBJECTS: click polygon vertices, [ENTER] finalise, [a/d] navigate')
             cancelled = self._annotate_objects(frame, frame_idx)
@@ -242,6 +258,11 @@ class AEONArenaRegister:
         self._cap.release()
         cv2.destroyAllWindows()
         return self.registration
+
+    def _annotate_arena(self, frame: np.ndarray, frame_idx: int) -> bool:
+        state = _DrawState()
+        win = f'AEON - Arena boundary - {self.annotation_info}' if self.annotation_info else 'AEON - Arena boundary (drag circle)'
+        # ... rest of method identical (uses `win` variable)
 
     def save(self, output_path: str | Path):
         self.registration.save(output_path)
@@ -314,12 +335,8 @@ class AEONArenaRegister:
     # ── object polygons (with navigation, using frame indices) ─────────────
 
     def _annotate_objects(self, frame: np.ndarray, base_frame_idx: int) -> bool:
-        """
-        Annotates objects on the given frame. Allows navigation (a/d) relative to base_frame_idx.
-        Returns True if user quit.
-        """
         state = _DrawState()
-        win = 'AEON - Objects (click vertices, ENTER finalise, a/d navigate, s skip, q quit)'
+        win = f'AEON - Objects - {self.annotation_info}' if self.annotation_info else 'AEON - Objects (click vertices, ENTER finalise)'
 
         state.current_frame_idx = base_frame_idx
         state.base_frame_idx = base_frame_idx
@@ -378,10 +395,10 @@ class AEONArenaRegister:
 
             # --- Navigation ---
             step = 0
-            if key == ord('a'):      step = -1
-            elif key == ord('d'):    step = 1
-            elif key == ord('A'):    step = -5
-            elif key == ord('D'):    step = 5
+            if key == ord('a'):      step = -5
+            elif key == ord('d'):    step = 5
+            elif key == ord('A'):    step = -25
+            elif key == ord('D'):    step = 25
 
             if step != 0:
                 new_idx = state.current_frame_idx + step
@@ -441,6 +458,7 @@ class AEONArenaRegister:
                     _frame=state.current_frame_idx,
                     timestamp_s=state.current_timestamp,
                     polygon=state.points.copy(),
+                    video_path=str(self.video_path),
                 )
                 frame_objects.append(ann)
                 print(f'  [✓] {label} ({identity}) saved at frame {state.current_frame_idx} '
@@ -545,9 +563,7 @@ def _parse_args():
         description='Interactive AEON arena object & boundary registration (polygon mode)'
     )
     p.add_argument('--video',   required=True, help='Path to video file')
-    p.add_argument('--csv',     required=True, help='Path to timestamped annotations CSV')
-    p.add_argument('--ts_col',  default='timestamp_s',
-                   help='CSV column name containing timestamps in seconds (default: timestamp_s)')
+    p.add_argument('--frames',  nargs='+', required=True, help='Frame numbers to annotate')
     p.add_argument('--output',  default='aeon_arena_registration.json',
                    help='Output JSON path (default: aeon_arena_registration.json)')
     p.add_argument('--identities', nargs='+', default=['Shelter', 'Object'],
@@ -559,8 +575,7 @@ def main():
     args = _parse_args()
     reg = AEONArenaRegister(
         video_path=args.video,
-        csv_path=args.csv,
-        ts_col=args.ts_col,
+        frames=[int(f) for f in args.frames],
         identity_choices=args.identities,
     )
     reg.run()
@@ -569,9 +584,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
-
-# TODO: fix the indexing issue, it starts from the 0 the correct video now I believe!
-# TODO: the wrong variable is noted into JSON for the annotated frame index.
-# Change the logic of the annotation - currently the annotation starts with the message start but maybe it would be worth implementing to wait for the maintenance to end - would not work for this session. 
-# TODO: Cross-check the the saved frame number with the actual frame number of the video.
