@@ -121,6 +121,8 @@ class SpatialContext:
     position_bin_ix: np.ndarray
     position_bin_iy: np.ndarray
     occupancy_map: np.ndarray
+    smoothed_x: np.ndarray
+    smoothed_y: np.ndarray
 
 
 def prepare_spatial_context(
@@ -142,7 +144,7 @@ def prepare_spatial_context(
     dt = np.append(dt, dt[-1] if len(dt) else 0.0)
     occupancy_map = compute_occupancy_map(ix, iy, bins, dt)
 
-    return SpatialContext(bins, ix, iy, occupancy_map)
+    return SpatialContext(bins, ix, iy, occupancy_map, smoothed_x, smoothed_y)
  
  
 def make_spatial_bins(
@@ -585,7 +587,7 @@ def compute_spatial_score_for_multiple_cells(
     x_range: Optional[tuple[float, float]] = None,
     y_range: Optional[tuple[float, float]] = None,
     rng: Optional[np.random.Generator] = None,
-) -> list[SpatialScoreResult]:
+) -> tuple[list[SpatialScoreResult], SpatialContext]:
     """Run the full spatial tuning pipeline for multiple cells.
  
     Smooths position -> bins -> matches spikes -> builds and smooths the rate
@@ -628,4 +630,4 @@ def compute_spatial_score_for_multiple_cells(
             _spatial_context=spatial_context,
         )
         results.append(result)
-    return results
+    return results, spatial_context
