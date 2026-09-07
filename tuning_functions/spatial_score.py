@@ -13,6 +13,7 @@
 #this is done based on cell-by-cell basis, at least 200 shuffles.
 #set the significance threshold for the tuning value and save whether the cell meets that (they used 99th percentile in Anderssen et al., 2003)
 
+#TODO: refactor for individual cell tuning. 
 
 """
 spatial_score.py
@@ -47,6 +48,8 @@ from __future__ import annotations
  
 from dataclasses import dataclass, field
 from typing import Optional
+import time
+from tqdm import tqdm
  
 import numpy as np
 from scipy.ndimage import gaussian_filter, gaussian_filter1d
@@ -108,6 +111,38 @@ class SpatialBins:
     @property
     def n_bins_y(self) -> int:
         return len(self.y_edges) - 1
+
+
+@dataclass
+class SpatialContext:
+    """Position-dependent data shared by rate-map calculations."""
+
+    bins: SpatialBins
+    position_bin_ix: np.ndarray
+    position_bin_iy: np.ndarray
+    occupancy_map: np.ndarray
+
+
+def prepare_spatial_context(
+    pos_x: np.ndarray,
+    pos_y: np.ndarray,
+    frame_times: np.ndarray,
+    bin_size: float,
+    x_range: Optional[tuple[float, float]] = None,
+    y_range: Optional[tuple[float, float]] = None,
+    position_smooth_window: int = 35,
+) -> SpatialContext:
+    """Precompute position-dependent data reused across cells and shuffles."""
+    smoothed_x, smoothed_y = smooth_position(pos_x, pos_y, position_smooth_window)
+    bins = make_spatial_bins(smoothed_x, smoothed_y, bin_size, x_range, y_range)
+    ix, iy = assign_bin_indices(smoothed_x, smoothed_y, bins)
+
+    frame_times = np.asarray(frame_times, dtype=float)
+    dt = np.diff(frame_times)
+    dt = np.append(dt, dt[-1] if len(dt) else 0.0)
+    occupancy_map = compute_occupancy_map(ix, iy, bins, dt)
+
+    return SpatialContext(bins, ix, iy, occupancy_map)
  
  
 def make_spatial_bins(
@@ -218,9 +253,9 @@ def compute_spike_count_map(
     bins: SpatialBins,
 ) -> np.ndarray:
     """Number of spikes fired in each spatial bin. Takes individual spikes and what spatial x and y bin they belong to."""
-    spike_map = np.zeros((bins.n_bins_y, bins.n_bins_x), dtype=float)
-    np.add.at(spike_map, (spike_bin_iy, spike_bin_ix), 1)
-    return spike_map
+    spike_count_map = np.zeros((bins.n_bins_y, bins.n_bins_x), dtype=float)
+    np.add.at(spike_count_map, (spike_bin_iy, spike_bin_ix), 1)
+    return spike_count_map
  
  
 def compute_rate_map(
@@ -234,6 +269,7 @@ def compute_rate_map(
     y_range: Optional[tuple[float, float]] = None,
     position_smooth_window: int = 35,
     min_occupancy_s: float = 0.0,
+    spatial_context: Optional[SpatialContext] = None,
 ) -> dict:
     """Full rate-map pipeline: smooth position -> bin -> match spikes ->
     occupancy-normalise -> smooth rate map.
@@ -246,15 +282,21 @@ def compute_rate_map(
         'bins'            : SpatialBins used
         'mean_rate'       : overall mean firing rate (Hz), spikes / total tracked time
     """
-    smoothed_x, smoothed_y = smooth_position(pos_x, pos_y, position_smooth_window)
- 
-    bins = make_spatial_bins(smoothed_x, smoothed_y, bin_size, x_range, y_range)
-    ix, iy = assign_bin_indices(smoothed_x, smoothed_y, bins)
+    if spatial_context is None:
+        spatial_context = prepare_spatial_context(
+            pos_x,
+            pos_y,
+            frame_times,
+            bin_size,
+            x_range=x_range,
+            y_range=y_range,
+            position_smooth_window=position_smooth_window,
+        )
 
-    frame_times = np.asarray(frame_times, dtype=float)
-    dt = np.diff(frame_times)
-    dt = np.append(dt, dt[-1] if len(dt) else 0.0)  # last sample: reuse previous interval
-    occupancy_map = compute_occupancy_map(ix, iy, bins, dt)
+    bins = spatial_context.bins
+    ix = spatial_context.position_bin_ix
+    iy = spatial_context.position_bin_iy
+    occupancy_map = spatial_context.occupancy_map
  
     spike_pos_idx = match_spikes_to_position(spike_times, frame_times)
     spike_ix = ix[spike_pos_idx]
@@ -360,10 +402,8 @@ def circular_shift_spike_times(
         raise ValueError("Session duration must be positive")
  
     rel = np.asarray(spike_times, dtype=float) - t0
-    shifted = (rel + shift) % duration
+    shifted = (rel + shift) % duration #wrapping around the session duration
     return shifted + t0
- 
-#TODO: check this for error
 
 def spatial_info_shuffle_test(
     spike_times: np.ndarray,
@@ -391,7 +431,9 @@ def spatial_info_shuffle_test(
         - the observed (unshuffled) value is compared against the shuffle
           distribution; significance = observed > `percentile`-th percentile
           of the shuffle distribution.
- 
+    
+    #TODO: consider shuffling within the same condition only.
+    
     Parameters
     ----------
     metric : 'info_content' (bits/spike, default) or 'info_rate' (bits/sec).
@@ -413,9 +455,9 @@ def spatial_info_shuffle_test(
     rng = rng or np.random.default_rng()
  
     pos_t = np.asarray(pos_t, dtype=float)
-    total_time = pos_t[-1] - pos_t[0]
+    shuffling_time = pos_t[-1] - pos_t[0]
     if max_shift_s is None:
-        max_shift_s = total_time - min_shift_s
+        max_shift_s = shuffling_time - min_shift_s
     if max_shift_s <= min_shift_s:
         raise ValueError(
             "max_shift_s must exceed min_shift_s; session may be too short "
@@ -480,6 +522,7 @@ def compute_spatial_score(
     x_range: Optional[tuple[float, float]] = None,
     y_range: Optional[tuple[float, float]] = None,
     rng: Optional[np.random.Generator] = None,
+    _spatial_context: Optional[SpatialContext] = None,
 ) -> SpatialScoreResult:
     """Run the full spatial tuning pipeline for a single cell.
  
@@ -492,6 +535,7 @@ def compute_spatial_score(
         x_range=x_range,
         y_range=y_range,
         position_smooth_window=position_smooth_window,
+        spatial_context=_spatial_context,
     )
  
     map_result = compute_rate_map(
@@ -525,3 +569,63 @@ def compute_spatial_score(
         shuffle=shuffle_result,
         bins=map_result["bins"],
     )
+
+def compute_spatial_score_for_multiple_cells(
+    spike_times_list: list[np.ndarray],
+    pos_x: np.ndarray,
+    pos_y: np.ndarray,
+    pos_t: np.ndarray,
+    bin_size: float,
+    n_shuffles: int = 200,
+    min_shift_s: float = 20.0,
+    percentile: float = 99.0,
+    metric: str = "info_content",
+    position_smooth_window: int = 35,
+    rate_map_smooth_sd_bins: float = 2.0,
+    x_range: Optional[tuple[float, float]] = None,
+    y_range: Optional[tuple[float, float]] = None,
+    rng: Optional[np.random.Generator] = None,
+) -> list[SpatialScoreResult]:
+    """Run the full spatial tuning pipeline for multiple cells.
+ 
+    Smooths position -> bins -> matches spikes -> builds and smooths the rate
+    map -> computes Skaggs spatial information -> runs the circular-shift
+    shuffle significance test.
+ 
+    Returns a list of SpatialScoreResult objects, one per cell.
+    """
+    spatial_context = prepare_spatial_context(
+        pos_x,
+        pos_y,
+        pos_t,
+        bin_size,
+        x_range=x_range,
+        y_range=y_range,
+        position_smooth_window=position_smooth_window,
+    )
+
+    results = []
+    for spike_times in tqdm(
+        spike_times_list,
+        desc="Computing spatial scores",
+        unit="cell",
+    ):
+        result = compute_spatial_score(
+            spike_times,
+            pos_x,
+            pos_y,
+            pos_t,
+            bin_size,
+            n_shuffles=n_shuffles,
+            min_shift_s=min_shift_s,
+            percentile=percentile,
+            metric=metric,
+            position_smooth_window=position_smooth_window,
+            rate_map_smooth_sd_bins=rate_map_smooth_sd_bins,
+            x_range=x_range,
+            y_range=y_range,
+            rng=rng,
+            _spatial_context=spatial_context,
+        )
+        results.append(result)
+    return results
