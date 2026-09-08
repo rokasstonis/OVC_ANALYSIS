@@ -60,7 +60,7 @@ from typing import Optional, Sequence, Hashable, Mapping, Any
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
-from spatial_score import match_spikes_to_position
+from spatial_score import match_spikes_to_position, SpatialContext, ShuffleResult
 
 # --------------------------------------------------------------------------
 # 1. Computing distance and bearing to the landmark
@@ -105,13 +105,13 @@ def compute_distance_bearing(
     return distance, allocentric_bearing, egocentric_bearing
 
 # --------------------------------------------------------------------------
-# 2. Polar data binning
+# 2. Polar data (distance x angle) binning
 # --------------------------------------------------------------------------
  
 @dataclass
 class PolarBins:
     distance_edges: np.ndarray
-    angle_bin_deg: float
+    angle_bin_rad: float
     bin_size: float  # distance bin width
  
     @property
@@ -120,13 +120,12 @@ class PolarBins:
  
     @property
     def n_bins_angle(self) -> int:
-        return int(round(2 * np.pi / self.angle_bin_deg))
- 
+        return int(round(2 * np.pi / self.angle_bin_rad))
  
 def make_polar_bins(
     distance: np.ndarray,
     bin_size: float,
-    angle_bin_rad: float = 10.0,
+    angle_bin_rad: float = np.pi / 18,  # 10 degrees
     max_distance: Optional[float] = None,
 ) -> PolarBins:
     """Build distance x angle bin edges.
@@ -145,7 +144,7 @@ def make_polar_bins(
     n_bins_distance = max(1, int(np.ceil(max_distance / bin_size)))
     distance_edges = np.arange(n_bins_distance + 1) * bin_size
  
-    return PolarBins(distance_edges=distance_edges, angle_bin_deg=angle_bin_rad, bin_size=bin_size)
+    return PolarBins(distance_edges=distance_edges, angle_bin_rad=angle_bin_rad, bin_size=bin_size)
  
  
 def assign_polar_bin_indices(
@@ -162,20 +161,24 @@ def assign_polar_bin_indices(
     idist = np.digitize(distance, bins.distance_edges) - 1
     idist = np.clip(idist, 0, bins.n_bins_distance - 1)
  
-    iangle = np.floor((np.asarray(bearing_deg, dtype=float) % (2 * np.pi)) / bins.angle_bin_deg)
+    iangle = np.floor((np.asarray(bearing_deg, dtype=float) % (2 * np.pi)) / bins.angle_bin_rad)
     iangle = (iangle.astype(int)) % bins.n_bins_angle
     return idist, iangle
 
 # --------------------------------------------------------------------------
-# Shared, once-per-epoch position preparation
+# OV context: polar binning built on top of an SpatialContext from spatial_score
 # --------------------------------------------------------------------------
  
 @dataclass
-class PreparedOVPosition:
-    """Everything derived from one epoch's (already-smoothed) position +
-    object location (no spikes yet). Computed once via `prepare_ov_position`
-    and reused across every neuron and every shuffle for that epoch."""
-    smoothed_pos: np.ndarray  #will need to truncate the stuff imported from spatial_cotnext
+class OVContext:
+    """Everything derived from one epoch's object-centred polar coordinates
+    (no spikes yet). Keeps a reference to the `SpatialContext` it was built
+    from, so that context's `.bins`/`.ix`/`.iy` (Cartesian) and smoothed
+    x/y/pos_t are available alongside the polar fields added here — nothing
+    Cartesian is recomputed. Computed once via `prepare_ov_position` and
+    reused across every neuron and every shuffle for that epoch.
+    """
+    spatial_context: SpatialContext
     distance: np.ndarray
     bearing_deg: np.ndarray
     bins: PolarBins
@@ -186,41 +189,52 @@ class PreparedOVPosition:
  
     @property
     def pos_t(self) -> np.ndarray:
-        return self.smoothed_pos.pos_t
+        return self.spatial_context.pos_t
  
  
 def prepare_ov_position(
-    smoothed_pos: np.ndarray,
+    spatial_context: SpatialContext,
     obj_x: float,
     obj_y: float,
     bin_size: float,
-    angle_bin_deg: float = 10.0,
+    angle_bin_rad: float = np.pi / 18,  # 10 degrees
     heading_deg: Optional[np.ndarray] = None,
     max_distance: Optional[float] = None,
-) -> PreparedOVPosition:
-    """Convert an already-smoothed positional trace to object-centred polar
-    coordinates, bin, and compute occupancy for one object-position epoch.
+) -> OVContext:
+    """Build the object-centred polar (distance, angle) context for one
+    epoch, on top of an already-built `SpatialContext` for that same epoch.
  
-    Takes a `spatial_score.SmoothedPosition` — the same smoothed trace
-    `spatial_score.prepare_position`/`prepare_position_from_smoothed` uses
-    for Cartesian binning — rather than raw x/y, so the (identical)
-    smoothing step is never repeated across modules. Call once per epoch,
-    reuse the result across every neuron recorded during that epoch.
+    Nothing Cartesian is recomputed: the returned `OVContext` keeps a
+    reference to `spatial_context` (`.spatial_context`), so its
+    `.bins`/`.ix`/`.iy`/smoothed x/y/pos_t remain directly accessible
+    alongside the polar fields built here.
+ 
+    heading_deg : optional per-sample heading (degrees). If omitted, falls
+        back to `spatial_context.heading_deg` — set automatically when the
+        context was built with ear coordinates via
+        `spatial_score.compute_head_direction_from_ears`/
+        `prepare_spatial_context`. Pass `heading_deg=None` on a context that
+        *does* have head direction attached to force allocentric OV bearing
+        instead of egocentric bearing (there's no separate "force allocentric"
+        flag — just don't pass a heading and don't rely on the context's).
     """
+    if heading_deg is None:
+        heading_deg = spatial_context.heading_deg
+ 
     distance, bearing_deg = compute_distance_bearing(
-        smoothed_pos.x, smoothed_pos.y, obj_x, obj_y, heading_deg=heading_deg
+        spatial_context.smoothed_x, spatial_context.smoothed_y, obj_x, obj_y, heading_deg=heading_deg
     )
  
-    bins = make_polar_bins(distance, bin_size, angle_bin_deg=angle_bin_deg, max_distance=max_distance)
+    bins = make_polar_bins(distance, bin_size, angle_bin_rad=angle_bin_rad, max_distance=max_distance)
     idist, iangle = assign_polar_bin_indices(distance, bearing_deg, bins)
  
-    dt = np.diff(smoothed_pos.pos_t)
+    dt = np.diff(spatial_context.pos_t)
     dt = np.append(dt, dt[-1] if len(dt) else 0.0)
     occupancy_map = np.zeros((bins.n_bins_distance, bins.n_bins_angle), dtype=float)
     np.add.at(occupancy_map, (idist, iangle), dt)
  
-    return PreparedOVPosition(
-        smoothed_pos=smoothed_pos,
+    return OVContext(
+        spatial_context=spatial_context,
         distance=distance,
         bearing_deg=bearing_deg,
         bins=bins,
@@ -236,7 +250,7 @@ def prepare_ov_position(
 
 def compute_ov_rate_map(
     spike_times: np.ndarray,
-    prepared: PreparedOVPosition,
+    ov_context: OVContext,
     smooth_sd_bins: float = 1.5,
     min_occupancy_s: float = 0.0,
 ) -> dict:
@@ -247,27 +261,25 @@ def compute_ov_rate_map(
     bins) that wraps around the angle axis ("nearest" at the distance edges,
     "wrap" around the angle edges) since the map is circular in angle.
     """
-    #TODO: cross-validate the smoothing parameter (Anderssen et al., 2003 used 1.5 bins for both distance and angle)
-
-    bins = prepared.bins
-    spike_pos_idx = match_spikes_to_position(spike_times, prepared.pos_t)
-    spike_idist = prepared.idist[spike_pos_idx]
-    spike_iangle = prepared.iangle[spike_pos_idx]
+    bins = ov_context.bins
+    spike_pos_idx = match_spikes_to_position(spike_times, ov_context.pos_t)
+    spike_idist = ov_context.idist[spike_pos_idx]
+    spike_iangle = ov_context.iangle[spike_pos_idx]
  
     spike_count_map = np.zeros((bins.n_bins_distance, bins.n_bins_angle), dtype=float)
     np.add.at(spike_count_map, (spike_idist, spike_iangle), 1)
  
     with np.errstate(divide="ignore", invalid="ignore"):
         raw_rate_map = np.where(
-            prepared.occupancy_map > min_occupancy_s,
-            spike_count_map / prepared.occupancy_map,
+            ov_context.occupancy_map > min_occupancy_s,
+            spike_count_map / ov_context.occupancy_map,
             0.0,
         )
  
     rate_map = gaussian_filter(raw_rate_map, sigma=smooth_sd_bins, mode=("nearest", "wrap"))
  
     n_spikes = spike_count_map.sum()
-    mean_rate = n_spikes / prepared.total_time if prepared.total_time > 0 else np.nan
+    mean_rate = n_spikes / ov_context.total_time if ov_context.total_time > 0 else np.nan
  
     return {
         "rate_map": rate_map,
@@ -279,12 +291,10 @@ def compute_ov_rate_map(
 # --------------------------------------------------------------------------
 # 3. cont. OV score: cross-epoch map correlation
 # --------------------------------------------------------------------------
- 
 def ov_score_from_maps(
     rate_maps: Sequence[np.ndarray],
     occupancy_maps: Sequence[np.ndarray],
     min_occupancy_s: float = 0.0,
-    min_n_shared_bins: int = 2,
 ) -> float:
     """OV score = Pearson correlation between (distance, angle) rate maps
     from different object-position epochs.
@@ -303,7 +313,7 @@ def ov_score_from_maps(
     for i in range(n):
         for j in range(i + 1, n):
             valid = (occupancy_maps[i] > min_occupancy_s) & (occupancy_maps[j] > min_occupancy_s)
-            if valid.sum() < min_n_shared_bins:
+            if valid.sum() < 2:
                 continue
             a = rate_maps[i][valid]
             b = rate_maps[j][valid]
@@ -314,10 +324,9 @@ def ov_score_from_maps(
  
     return float(np.mean(correlations)) if correlations else np.nan
  
- 
 def compute_ov_maps_and_score(
     spike_times_per_epoch: Sequence[np.ndarray],
-    prepared_per_epoch: Sequence[PreparedOVPosition],
+    ov_contexts_per_epoch: Sequence[OVContext],
     smooth_sd_bins: float = 1.5,
     min_occupancy_s: float = 0.0,
 ) -> dict:
@@ -325,12 +334,12 @@ def compute_ov_maps_and_score(
     resulting OV score."""
     rate_maps = []
     occupancy_maps = []
-    for spikes, prepared in zip(spike_times_per_epoch, prepared_per_epoch):
+    for spikes, ov_context in zip(spike_times_per_epoch, ov_contexts_per_epoch):
         result = compute_ov_rate_map(
-            spikes, prepared, smooth_sd_bins=smooth_sd_bins, min_occupancy_s=min_occupancy_s
+            spikes, ov_context, smooth_sd_bins=smooth_sd_bins, min_occupancy_s=min_occupancy_s
         )
         rate_maps.append(result["rate_map"])
-        occupancy_maps.append(prepared.occupancy_map)
+        occupancy_maps.append(ov_context.occupancy_map)
  
     score = ov_score_from_maps(rate_maps, occupancy_maps, min_occupancy_s=min_occupancy_s)
     return {"rate_maps": rate_maps, "ov_score": score}
@@ -338,3 +347,216 @@ def compute_ov_maps_and_score(
 # --------------------------------------------------------------------------
 # 4. Circular-shift shuffle significance test (Anderssen et al., 2003)
 # --------------------------------------------------------------------------
+
+def ov_score_shuffle_test(
+    spike_times_per_epoch: Sequence[np.ndarray],
+    ov_contexts_per_epoch: Sequence[OVContext],
+    n_shuffles: int = 200,
+    min_shift_s: float = 20.0,
+    max_shift_s: Optional[float] = None,
+    percentile: float = 99.0,
+    smooth_sd_bins: float = 1.5,
+    min_occupancy_s: float = 0.0,
+    rng: Optional[np.random.Generator] = None,
+) -> ShuffleResult:
+    """Assess significance of the OV score via circular-shift shuffling.
+ 
+    Each epoch's spike train is independently circularly shifted relative to
+    its own positional trace (reusing `spatial_score.circular_shift_spike_times`)
+    by an amount drawn from Uniform(min_shift_s, epoch_duration - min_shift_s),
+    wrapping within that epoch. The OV score is recomputed from the shuffled
+    maps and this is repeated `n_shuffles` (>= 200) times. Significance =
+    observed OV score exceeds the `percentile`-th percentile of the shuffle
+    distribution.
+    """
+    if n_shuffles < 200:
+        raise ValueError("Anderssen et al. (2003) requires at least 200 shuffles")
+ 
+    rng = rng or np.random.default_rng()
+ 
+    durations = [ctx.pos_t[-1] - ctx.pos_t[0] for ctx in ov_contexts_per_epoch]
+    if max_shift_s is None:
+        max_shifts = [d - min_shift_s for d in durations]
+    else:
+        max_shifts = [max_shift_s] * len(ov_contexts_per_epoch)
+    for d, ms in zip(durations, max_shifts):
+        if ms <= min_shift_s:
+            raise ValueError(
+                "max_shift_s must exceed min_shift_s; an epoch may be too short "
+                "for the requested min_shift_s"
+            )
+ 
+    observed = compute_ov_maps_and_score(
+        spike_times_per_epoch, ov_contexts_per_epoch, smooth_sd_bins, min_occupancy_s
+    )["ov_score"]
+ 
+    shuffled_values = np.empty(n_shuffles, dtype=float)
+    for i in range(n_shuffles):
+        shifted_spikes_per_epoch = []
+        for spikes, ov_context, max_shift in zip(spike_times_per_epoch, ov_contexts_per_epoch, max_shifts):
+            # t_shift ~ Uniform(a, b): p(t_shift) = 1 / (b - a), drawn independently per epoch
+            shift = rng.uniform(low=min_shift_s, high=max_shift)
+            shifted_spikes_per_epoch.append(circular_shift_spike_times(spikes, ov_context.pos_t, shift))
+ 
+        rate_maps, occupancy_maps = [], []
+        for spikes, ov_context in zip(shifted_spikes_per_epoch, ov_contexts_per_epoch):
+            result = compute_ov_rate_map(
+                spikes, ov_context, smooth_sd_bins=smooth_sd_bins, min_occupancy_s=min_occupancy_s
+            )
+            rate_maps.append(result["rate_map"])
+            occupancy_maps.append(ov_context.occupancy_map)
+ 
+        shuffled_values[i] = ov_score_from_maps(rate_maps, occupancy_maps, min_occupancy_s=min_occupancy_s)
+ 
+    threshold = float(np.nanpercentile(shuffled_values, percentile))
+    is_significant = bool(observed > threshold)
+ 
+    return ShuffleResult(
+        observed=observed,
+        shuffled=shuffled_values,
+        threshold=threshold,
+        percentile=percentile,
+        is_significant=is_significant,
+        n_shuffles=n_shuffles,
+    )
+
+# --------------------------------------------------------------------------
+# Top-level convenience wrapper
+# --------------------------------------------------------------------------
+ 
+@dataclass
+class OVScoreResult:
+    rate_maps: list[np.ndarray]  # one per epoch
+    ov_score: float
+    shuffle: ShuffleResult
+ 
+ 
+def compute_ov_spatial_score(
+    spike_times_per_epoch: Sequence[np.ndarray],
+    ov_contexts_per_epoch: Sequence[OVContext],
+    n_shuffles: int = 200,
+    min_shift_s: float = 20.0,
+    percentile: float = 99.0,
+    smooth_sd_bins: float = 1.5,
+    min_occupancy_s: float = 0.0,
+    rng: Optional[np.random.Generator] = None,
+) -> OVScoreResult:
+    """Rate maps + OV score + shuffle significance for one neuron, given a
+    set of epochs already processed with `prepare_ov_position`."""
+    maps_and_score = compute_ov_maps_and_score(
+        spike_times_per_epoch, ov_contexts_per_epoch, smooth_sd_bins, min_occupancy_s
+    )
+    shuffle_result = ov_score_shuffle_test(
+        spike_times_per_epoch,
+        ov_contexts_per_epoch,
+        n_shuffles=n_shuffles,
+        min_shift_s=min_shift_s,
+        percentile=percentile,
+        smooth_sd_bins=smooth_sd_bins,
+        min_occupancy_s=min_occupancy_s,
+        rng=rng,
+    )
+    return OVScoreResult(
+        rate_maps=maps_and_score["rate_maps"],
+        ov_score=maps_and_score["ov_score"],
+        shuffle=shuffle_result,
+    )
+ 
+ 
+def compute_ov_score_for_multiple_cells(
+    spike_times_by_neuron: Sequence[Sequence[np.ndarray]],
+    spatial_contexts_per_epoch: Sequence[SpatialContext],
+    obj_xy_per_epoch: Sequence[tuple[float, float]],
+    bin_size: float,
+    angle_bin_deg: float = 10.0,
+    heading_deg_per_epoch: Optional[Sequence[Optional[np.ndarray]]] = None,
+    neuron_ids: Optional[Sequence[Hashable]] = None,
+    n_shuffles: int = 200,
+    min_shift_s: float = 20.0,
+    percentile: float = 99.0,
+    smooth_sd_bins: float = 1.5,
+    max_distance: Optional[float] = None,
+    min_occupancy_s: float = 0.0,
+    seed: Optional[int] = None,
+) -> tuple[dict[Hashable, OVScoreResult], list[OVContext]]:
+    """Run the OV-score pipeline across a population of neurons recorded
+    across a set of object-position epochs within the same session.
+ 
+    Parameters
+    ----------
+    spike_times_by_neuron : sequence of length n_neurons; each element is a
+        sequence of length n_epochs of that neuron's spike-time arrays
+        (one array per epoch, in the same order as `spatial_contexts_per_epoch`).
+    spatial_contexts_per_epoch : sequence of length n_epochs of
+        `spatial_score.SpatialContext` — one per object-position epoch,
+        typically the same objects returned by
+        `spatial_score.compute_spatial_score_for_multiple_cells` (or built
+        directly via `spatial_score.prepare_spatial_context`) for that
+        epoch's place/grid-style scoring. Nothing here re-smooths or
+        rebuilds them.
+    obj_xy_per_epoch : sequence of length n_epochs of (obj_x, obj_y) giving
+        the object's location during that epoch.
+    heading_deg_per_epoch : optional sequence of length n_epochs of
+        per-sample heading arrays (or None per epoch). Defaults to each
+        epoch's `spatial_context.heading_deg` (auto-attached from ear
+        coordinates upstream, if any) — pass an explicit all-None sequence
+        here to force allocentric OV bearing even when head direction is
+        available.
+    neuron_ids : optional labels used as the keys of the returned dict.
+    seed : optional seed; each neuron gets an independently-spawned child
+        RNG so shuffle draws don't correlate across cells, while the whole
+        run stays reproducible.
+ 
+    Returns
+    -------
+    (results, ov_contexts_per_epoch): dict mapping neuron_id -> OVScoreResult,
+    and the list of per-epoch OVContext objects (each carrying its source
+    SpatialContext, for further cross-referencing with Cartesian bins).
+    """
+    if heading_deg_per_epoch is None:
+        heading_deg_per_epoch = [ctx.heading_deg for ctx in spatial_contexts_per_epoch]
+ 
+    # Distance bins must be identical across epochs for the maps to be
+    # correlated bin-for-bin, so resolve a single shared max_distance up
+    # front (from all epochs combined) unless the caller fixed one.
+    if max_distance is None:
+        per_epoch_max = []
+        for ctx, (ox, oy), hd in zip(spatial_contexts_per_epoch, obj_xy_per_epoch, heading_deg_per_epoch):
+            d, _ = compute_distance_bearing(ctx.smoothed_x, ctx.smoothed_y, ox, oy, heading_deg=hd)
+            per_epoch_max.append(np.nanmax(d))
+        max_distance = float(np.max(per_epoch_max))
+ 
+    ov_contexts_per_epoch = [
+        prepare_ov_position(
+            ctx, ox, oy,
+            bin_size=bin_size,
+            angle_bin_deg=angle_bin_deg,
+            heading_deg=hd,
+            max_distance=max_distance,
+        )
+        for ctx, (ox, oy), hd in zip(spatial_contexts_per_epoch, obj_xy_per_epoch, heading_deg_per_epoch)
+    ]
+ 
+    if neuron_ids is None:
+        neuron_ids = range(len(spike_times_by_neuron))
+    elif len(neuron_ids) != len(spike_times_by_neuron):
+        raise ValueError("neuron_ids must be the same length as spike_times_by_neuron")
+ 
+    parent_rng = np.random.default_rng(seed)
+    child_rngs = parent_rng.spawn(len(spike_times_by_neuron))
+ 
+    results: dict[Hashable, OVScoreResult] = {}
+    for neuron_id, spikes_per_epoch, child_rng in zip(neuron_ids, spike_times_by_neuron, child_rngs):
+        spikes_per_epoch = [np.asarray(s, dtype=float) for s in spikes_per_epoch]
+        results[neuron_id] = compute_ov_spatial_score(
+            spikes_per_epoch,
+            ov_contexts_per_epoch,
+            n_shuffles=n_shuffles,
+            min_shift_s=min_shift_s,
+            percentile=percentile,
+            smooth_sd_bins=smooth_sd_bins,
+            min_occupancy_s=min_occupancy_s,
+            rng=child_rng,
+        )
+    return results, ov_contexts_per_epoch
+ 

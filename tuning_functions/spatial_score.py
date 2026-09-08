@@ -27,10 +27,10 @@ Pipeline implemented here:
 2.  Bin the (smoothed) positions into a bin_size x bin_size spatial grid.
 3.  Match spike timestamps to positional timestamps, then compute an
     occupancy-normalised firing-rate map (spikes per bin / time spent per bin).
-4.  Smooth the rate map with a 2D Gaussian kernel (s.d. = 2 bins) in x and y.
-5.  Compute Skaggs spatial information rate (bits/sec) and spatial information
+(TODO:  Smooth the rate map with a 2D Gaussian kernel (s.d. = 2 bins) in x and y.)
+4.  Compute Skaggs spatial information rate (bits/sec) and spatial information
     content (bits/spike), Skaggs et al. 1997.
-6.  Assess significance of spatial tuning via a circular-shift shuffle
+5.  Assess significance of spatial tuning via a circular-shift shuffle
     procedure (Anderssen et al., 2003). Significance = observed value
     exceeds the 99th percentile of the shuffle distribution.
  
@@ -494,7 +494,7 @@ def spatial_info_shuffle_test(
  
  
 # --------------------------------------------------------------------------
-# 6. Top-level convenience wrapper
+# Top-level convenience wrapper
 # --------------------------------------------------------------------------
  
 @dataclass
