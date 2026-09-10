@@ -1,4 +1,4 @@
-#bin the smooth animal's position and spikes into bins of distance (bin_size) and angle (10 degrees in Anderssen et al., 2021).
+#bin the smooth animal's position and spikes into bins of distance (bin_size) and angle (10 degrees in Andersson et al., 2021).
 #firing rate for each distance and angle bin is calculated as n spikes per bin / time spent in bin
 #the maps are circularly smoothed with a 2D Gaussian kernel with s.d. of 1.5 bins (for both distance and angle)
 
@@ -8,9 +8,9 @@
 #I believe this could also be used to calculate the egocentric bearing cells as they are just not distance tuned. 
 
 #to find the significant tuning cut-off values, the entire spike timestamp sequnce is circularly shifted relative to the positional sequence by a random number, wrapping around the session,
-#The shift amount is drawn from the unifrom distribution such that p(t_shift) = 1/(b-a), where a is the minimum shift (e.g., 20 seconds in Anderssen et al., 2021) and b is the maximum shift (e.g., total recording time - 20 second).
+#The shift amount is drawn from the unifrom distribution such that p(t_shift) = 1/(b-a), where a is the minimum shift (e.g., 20 seconds in Andersson et al., 2021) and b is the maximum shift (e.g., total recording time - 20 second).
 #this is done based on cell-by-cell basis, at least 200 shuffles.
-#set the significance threshold for the tuning value and save whether the cell meets that (they used 99th percentile in Anderssen et al., 2021)
+#set the significance threshold for the tuning value and save whether the cell meets that (they used 99th percentile in Andersson et al., 2021)
 
 
 """
@@ -27,7 +27,7 @@ Pipeline implemented here:
 1. Having the landmark position, the animal's smoothed position and head direction are converted into distance and bearing to the landmark.
 2. The animal's distance and bearing to the landmark are then binned into a 2D grid of (distance, angle) bins. 
 3. The resulting map is circularly smoothed and the OV score is computed as the Pearson correlation between maps obtained across different object-position epochs. 
-4. The significance is assessed via circular-shift shuffling of the spike train relative to the positional trace (Anderssen et al., 2021).
+4. The significance is assessed via circular-shift shuffling of the spike train relative to the positional trace (Andersson et al., 2021).
 
 Egocentric bearing cells
 -------------------------
@@ -345,7 +345,7 @@ def compute_ov_maps_and_score(
     return {"rate_maps": rate_maps, "ov_score": score}
 
 # --------------------------------------------------------------------------
-# 4. Circular-shift shuffle significance test (Anderssen et al., 2021)
+# 4. Circular-shift shuffle significance test (Andersson et al., 2021)
 # --------------------------------------------------------------------------
 
 def ov_score_shuffle_test(
@@ -370,7 +370,7 @@ def ov_score_shuffle_test(
     distribution.
     """
     if n_shuffles < 200:
-        raise ValueError("Anderssen et al. (2021) requires at least 200 shuffles")
+        raise ValueError("Andersson et al. (2021) requires at least 200 shuffles")
  
     rng = rng or np.random.default_rng()
  

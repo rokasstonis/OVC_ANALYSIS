@@ -9,9 +9,9 @@
 
 
 #to find the significant tuning cut-off values, the entire spike timestamp sequnce is circularly shifted relative to the positional sequence by a random number, wrapping around the session,
-#The shift amount is drawn from the unifrom distribution such that p(t_shift) = 1/(b-a), where a is the minimum shift (e.g., 20 seconds in Anderssen et al., 2021) and b is the maximum shift (e.g., total recording time - 20 second).
+#The shift amount is drawn from the unifrom distribution such that p(t_shift) = 1/(b-a), where a is the minimum shift (e.g., 20 seconds in Andersson et al., 2021) and b is the maximum shift (e.g., total recording time - 20 second).
 #this is done based on cell-by-cell basis, at least 200 shuffles.
-#set the significance threshold for the tuning value and save whether the cell meets that (they used 99th percentile in Anderssen et al., 2021)
+#set the significance threshold for the tuning value and save whether the cell meets that (they used 99th percentile in Andersson et al., 2021)
 
 #TODO: refactor for individual cell tuning. 
 
@@ -31,7 +31,7 @@ Pipeline implemented here:
 4.  Compute Skaggs spatial information rate (bits/sec) and spatial information
     content (bits/spike), Skaggs et al. 1997.
 5.  Assess significance of spatial tuning via a circular-shift shuffle
-    procedure (Anderssen et al., 2021). Significance = observed value
+    procedure (Andersson et al., 2021). Significance = observed value
     exceeds the 99th percentile of the shuffle distribution.
  
 Assumptions
@@ -373,7 +373,7 @@ def skaggs_spatial_info(
     return {"info_rate": info_rate, "info_content": info_content, "mean_rate": mean_rate}
  
 # --------------------------------------------------------------------------
-# 5. Circular-shift shuffle significance test (Anderssen et al., 2021)
+# 5. Circular-shift shuffle significance test (Andersson et al., 2021)
 # --------------------------------------------------------------------------
  
 @dataclass
@@ -423,7 +423,7 @@ def spatial_info_shuffle_test(
 ) -> ShuffleResult:
     """Assess significance of spatial tuning via circular-shift shuffling.
  
-    Procedure (Anderssen et al., 2021):
+    Procedure (Andersson et al., 2021):
         - the spike train is circularly shifted relative to position by a
           random amount t_shift ~ Uniform(a, b), wrapping around the session,
           with a = min_shift_s (default 20 s) and b = total_time - min_shift_s
@@ -449,7 +449,7 @@ def spatial_info_shuffle_test(
     the significance threshold, and a boolean significance flag.
     """
     if n_shuffles < 200:
-        raise ValueError("Anderssen et al. (2021) requires at least 200 shuffles")
+        raise ValueError("Andersson et al. (2021) requires at least 200 shuffles")
     if metric not in ("info_content", "info_rate"):
         raise ValueError("metric must be 'info_content' or 'info_rate'")
  

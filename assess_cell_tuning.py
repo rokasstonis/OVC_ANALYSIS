@@ -4,4 +4,4 @@
 #inteded use is as follows: spatial_score, ov_score, ,baysian_field_inference, field_novelty_test, head_direction_score, ego_bearing_score, consider adding : speed, angular acceleration, linear acceleration, etc. as needed
 #filter cells whose tuning is on the 99th percetile of the shuffle distribution to identify actually tuned cells.
 
-#to make sure that the responses are vectorial, have an exclusion zone around the object - Anderssen used 2 bins
+#to make sure that the responses are vectorial, have an exclusion zone around the object - Andersson used 2 bins
