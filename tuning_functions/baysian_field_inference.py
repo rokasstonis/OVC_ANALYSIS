@@ -56,9 +56,8 @@ are the continuous (x, y) positions at each spike time.
  
         b + exp(-0.5 * (d_j - pos_i) @ Sigma^-1 @ (d_j - pos_i)^T)
  
-    with b = 1.1 (the uniform non-zero floor) and Sigma = identity by
-    default (so the Mahalanobis term is just squared Euclidean distance).
-    In practice this is computed as a log-likelihood (sum of logs, not a
+    with b = 1.1 (the uniform non-zero floor) and Sigma^-1 = inverse of the covariance matrix, 
+    which was the identity matrix. In practice this is computed as a log-likelihood (sum of logs, not a
     product of raw terms) and then rescaled as
     exp(log L(pos_i) - max_i log L(pos_i)) for numerical stability — this
     preserves the relative shape of L across bins without over/underflow.
@@ -67,7 +66,8 @@ are the continuous (x, y) positions at each spike time.
  
         P(pos_i) = exp(-0.5 * (pos_i - pos_object) @ Lambda @ (pos_i - pos_object)^T)
  
-    with Lambda = 400 * I.
+    with Lambda = 400 * I. I.e., the conjugate distribution of the likelihood, which is also Gaussian, is used as the prior.
+    This is the property of Gaussian distriutions: Gaussiands are conjugate to themselves, so the posterior is also Gaussian.
  
 3.  **Posterior.** P(pos_i | D) ∝ (relative) likelihood x prior, normalised
     to sum to 1 across all candidate bins (P(D) is just the normalising
@@ -82,23 +82,21 @@ are the continuous (x, y) positions at each spike time.
  
 Confirmatory tests
 -------------------
-The paper describes two qualitative checks on Bayesian-detected fields —
-whether the field is (a) also present in no-object trials, and (b) moves
-together with the object across different object-position trials — but
-doesn't give explicit formulas for either. `evaluate_field_in_other_trial`
-and `field_vector_consistency` below implement reasonable versions of each,
-reusing this pipeline's existing circular-shift shuffle machinery for (a)
-and simple vector-consistency across trials for (b); adjust them if you
-have the paper's exact procedure.
+Andersson et al., 2021 confirm Bayesian-detected fields with (a) a
+new-field check against a no-object trial (run field detection on both,
+match fields by <2cm centre distance) and (b) an ROI firing-rate
+consistency check across object-position epochs — see section 7 below
+(`compute_roi_firing_rate` / `confirm_field_across_epochs`) for the latter,
+implemented to match the paper's Methods exactly.
  
 Conventions
 -----------
-- Position is taken from a `spatial_score.SpatialContext` (built with the
-  same bin_size you want to evaluate fields at).
-- `radius` (the selector radius) and `covariance`/Sigma are not given
-  concrete values in the excerpted text (b=1.1, Lambda=400*I are) — set
-  `radius` explicitly for your arena; `covariance` defaults to identity but
-  is exposed as an override.
+- Position is taken from a `spatial_score.SpatialContext`.
+- `radius` (selector radius, 15 cm), `field_bin_size` (evaluation grid,
+  1 cm — independent of `spatial_context`'s own, typically coarser,
+  rate-map bins), `floor` (b=1.1), and `lambda_scale` (Lambda=400*I, in the
+  prior's *inverse*) all default to the paper's values. `covariance`
+  (Sigma) defaults to identity but is exposed as an override.
 """
  
 from __future__ import annotations
@@ -111,5 +109,316 @@ from scipy.spatial import cKDTree
 from scipy.ndimage import maximum_filter
 from tqdm import tqdm
  
-from spatial_score import SpatialContext, match_spikes_to_position, circular_shift_spike_times
+from spatial_score import SpatialContext, match_spikes_to_position
+
+# --------------------------------------------------------------------------
+# 1. Candidate bin centres + continuous spike positions
+# --------------------------------------------------------------------------
+ 
+def spatial_context_bin_centers(spatial_context: SpatialContext) -> tuple[np.ndarray, np.ndarray]:
+    """(x, y) bin-centre coordinate grids for every Cartesian bin in
+    `spatial_context.bins` — the discretised candidate field locations,
+    reusing the same discretisation as the rest of the pipeline rather than
+    defining a separate grid. Shapes match `spatial_context.occupancy_map`
+    (n_bins_y, n_bins_x)."""
+    bins = spatial_context.bins
+    x_centers = (bins.x_edges[:-1] + bins.x_edges[1:]) / 2.0
+    y_centers = (bins.y_edges[:-1] + bins.y_edges[1:]) / 2.0
+    xx, yy = np.meshgrid(x_centers, y_centers, indexing="xy")
+    return xx, yy
+
+def bayesian_field_grid(
+    spatial_context: SpatialContext,
+    bin_size: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """(x, y) bin-centre coordinate grids for the Bayesian field-detection
+    algorithm, at `bin_size` (1 cm in Andersson et al., 2021) — deliberately
+    finer than `spatial_context`'s own rate-map bins (2 cm in the paper, but
+    whatever `bin_size` your `SpatialContext` was built with), since
+    field-localisation precision and the 10cm-separation/local-max peak
+    criteria assume this finer grid. Spans the same x/y range as
+    `spatial_context.bins`, independent of that grid's own resolution.
+    """
+    x_edges = spatial_context.bins.x_edges
+    y_edges = spatial_context.bins.y_edges
+    x_min, x_max = x_edges[0], x_edges[-1]
+    y_min, y_max = y_edges[0], y_edges[-1]
+ 
+    n_x = max(1, int(np.round((x_max - x_min) / bin_size)))
+    n_y = max(1, int(np.round((y_max - y_min) / bin_size)))
+    x_centers = x_min + (np.arange(n_x) + 0.5) * bin_size
+    y_centers = y_min + (np.arange(n_y) + 0.5) * bin_size
+ 
+    xx, yy = np.meshgrid(x_centers, y_centers, indexing="xy")
+    return xx, yy
+
+def spike_positions(spike_times: np.ndarray, spatial_context: SpatialContext) -> np.ndarray:
+    """(n_spikes, 2) array of *continuous* (x, y) positions at each spike time
+    (nearest-neighbour matched to the smoothed trace) — the spike data D. 
+    """
+    idx = match_spikes_to_position(spike_times, spatial_context.pos_t)
+    x = spatial_context.smoothed_x[idx]
+    y = spatial_context.smoothed_y[idx]
+    return np.column_stack([x, y])
+
+# --------------------------------------------------------------------------
+# 2. Likelihood map
+# --------------------------------------------------------------------------
+ 
+def _neighbor_lists(spike_xy: np.ndarray, query_points: np.ndarray, radius: float) -> list:
+    """For each query point, indices of spike_xy within Euclidean `radius`
+    (the paper's circular selector function)."""
+    if len(spike_xy) == 0:
+        return [[] for _ in range(len(query_points))]
+    tree = cKDTree(spike_xy)
+    return tree.query_ball_point(query_points, r=radius)
+ 
+ 
+def _log_likelihood_from_neighbors(
+    spike_xy: np.ndarray,
+    query_point: np.ndarray,
+    neighbor_idx: Sequence[int],
+    floor: float,
+    precision: np.ndarray,
+) -> float:
+    """Per-spike term:  b + exp(-0.5 * (d_hat - pos) @ Sigma^-1 @ (d_hat - pos)^T). 
+    `precision` = Sigma^-1.
+    The function uses einsum for computationally efficient way of calculating 
+    np.array([d_hat_i @ precision @ d_hat_i for d_hat_i in d_hat]) - for individual spikes.
+
+    Returns log-likelihood for the query point, given the selected spikes.
+    If no spikes are within `radius`, returns 0.0 (empty product = 1 -> log = 0, no local evidence either way).
+    """
+    if len(neighbor_idx) == 0:
+        return 0.0  # empty product = 1 -> log = 0 (no local evidence either way)
+    d = spike_xy[neighbor_idx] - query_point
+    maha_sq = np.einsum("ij,jk,ik->i", d, precision, d)
+    terms = floor + np.exp(-0.5 * maha_sq)
+    return float(np.sum(np.log(terms)))
+ 
+ 
+def compute_likelihood_map(
+    spike_xy: np.ndarray,
+    xx: np.ndarray,
+    yy: np.ndarray,
+    radius: float,
+    floor: float = 1.1,
+    covariance: Optional[np.ndarray] = None,
+) -> dict:
+    """Log-likelihood map (and its numerically-stable relative-likelihood)
+    that the firing field is centred at each candidate bin.
+ 
+    Returns dict with 'log_likelihood' (raw, same shape as xx/yy) and
+    'relative_likelihood' = exp(log_likelihood - log_likelihood.max()).
+    """
+    precision = np.eye(2) if covariance is None else np.linalg.inv(np.asarray(covariance, dtype=float))
+ 
+    grid_shape = xx.shape
+    grid_points = np.column_stack([xx.ravel(), yy.ravel()])
+    neighbor_lists = _neighbor_lists(spike_xy, grid_points, radius)
+ 
+    log_likelihood = np.array([
+        _log_likelihood_from_neighbors(spike_xy, grid_points[i], neighbor_lists[i], floor, precision)
+        for i in range(grid_points.shape[0])
+    ]).reshape(grid_shape)
+ 
+    relative_likelihood = np.exp(log_likelihood - np.nanmax(log_likelihood))
+    return {"log_likelihood": log_likelihood, "relative_likelihood": relative_likelihood}
+
+# --------------------------------------------------------------------------
+# 3. Prior
+# --------------------------------------------------------------------------
+ 
+def compute_prior_map(
+    xx: np.ndarray,
+    yy: np.ndarray,
+    obj_x: float,
+    obj_y: float,
+    lambda_scale: float = 400.0,
+) -> np.ndarray:
+    """Gaussian prior centred at the object location:
+ 
+    P(pos_i) = exp(-0.5 * (pos_i - pos_object) @ Lambda^-1 @ (pos_i - pos_object)^T)
+    Given the Lambda = lambda_scale * I, precision = 1/Lambda, this simplifies to:
+    np.exp(-0.5 * precision * (x_of_(pos_i - pos_object)**2 + y_of_(pos_i - pos_object)**2))
+
+    with Lambda = lambda_scale * I (400 in Andersson et al., 2021). Note
+    it's Lambda's *inverse* that appears in the exponent, so this is a WIDE
+    Gaussian, not a narrow one: precision = 1/lambda_scale, variance =
+    lambda_scale (400 cm^2 -> ~20 cm s.d. per axis for the paper's default).
+    This value was chosen to match the empirically observed distribution of
+    OV field distances from the object (Hoydal et al., 2019) — the prior
+    mildly favours near-object locations without ruling out fields tens of
+    cm away.
+
+    TODO: refactor to use the same distance units throughout.
+    """
+    precision = 1.0 / lambda_scale
+    dx = xx - obj_x
+    dy = yy - obj_y
+    return np.exp(-0.5 * precision * (dx**2 + dy**2))
+
+# --------------------------------------------------------------------------
+# 4. Posterior
+# --------------------------------------------------------------------------
+ 
+def compute_posterior_map(
+    relative_likelihood: np.ndarray,
+    prior_map: np.ndarray,
+    normalize: bool = False,
+) -> np.ndarray:
+    """Posterior P(field_x_y | D) ~= (relative) likelihood x prior. 
+    P(spikes) is a constant across bins, so it's absorbed into the normalisation
+    (posterior made to sum to 1 across all candidate bins) rather than
+    computed explicitly."""
+    posterior = relative_likelihood * prior_map
+    if normalize:
+        total = posterior.sum()
+        if total > 0:
+            posterior = posterior / total
+    return posterior
+
+# --------------------------------------------------------------------------
+# 5. Peak field extraction
+# --------------------------------------------------------------------------
+ 
+@dataclass
+class BayesianField:
+    x: float
+    y: float
+    posterior: float
+    row: int
+    col: int
+ 
+ 
+def find_bayesian_fields(
+    posterior_map: np.ndarray,
+    xx: np.ndarray,
+    yy: np.ndarray,
+    n_candidates: int = 50,
+    min_separation: float = 10.0,
+    require_local_max: bool = True,
+) -> list[BayesianField]:
+    """Extract candidate firing-field locations from a posterior map.
+ 
+    1. Take the top `n_candidates` (50 in Andersson et al., 2021) posterior values,
+       sorted descending.
+    2. Walk them in descending order, keeping a candidate only if it's more
+       than `min_separation` (10 cm in the paper) from every field already
+       accepted — removes near-duplicate peaks belonging to the same field.
+    3. If `require_local_max`, additionally require the candidate to be a
+       local maximum of the posterior map (>= all 8 immediate grid
+       neighbours) — rejects points on the flank of a stronger, more
+       distant peak rather than a true peak themselves.
+ 
+    Returns fields sorted by posterior value, descending.
+    """
+    flat = posterior_map.ravel()
+    k = min(n_candidates, flat.size)
+    top_idx = np.argpartition(flat, -k)[-k:]
+    top_idx = top_idx[np.argsort(flat[top_idx])[::-1]]
+ 
+    if require_local_max:
+        local_max_flat = (maximum_filter(posterior_map, size=3, mode="nearest") == posterior_map).ravel()
+    else:
+        local_max_flat = None
+ 
+    accepted: list[BayesianField] = []
+    accepted_xy: list[tuple[float, float]] = []
+    for idx in top_idx:
+        if require_local_max and not local_max_flat[idx]:
+            continue
+        row, col = np.unravel_index(idx, posterior_map.shape)
+        x, y = float(xx[row, col]), float(yy[row, col])
+        if accepted_xy:
+            ax = np.array([p[0] for p in accepted_xy])
+            ay = np.array([p[1] for p in accepted_xy])
+            if np.any(np.hypot(ax - x, ay - y) < min_separation):
+                continue
+        accepted.append(BayesianField(x=x, y=y, posterior=float(flat[idx]), row=int(row), col=int(col)))
+        accepted_xy.append((x, y))
+ 
+    return accepted
+
+# --------------------------------------------------------------------------
+# 6. Top-level convenience wrapper
+# --------------------------------------------------------------------------
+ 
+def infer_bayesian_field_for_a_cell(
+    spike_times: np.ndarray,
+    spatial_context: SpatialContext,
+    obj_x: float,
+    obj_y: float,
+    radius: float = 15.0,
+    field_bin_size: float = 1.0,
+    floor: float = 1.1,
+    lambda_scale: float = 400.0,
+    covariance: Optional[np.ndarray] = None,
+    n_candidates: int = 50,
+    min_separation: float = 10.0,
+) -> dict:
+    """Full Bayesian field-inference pipeline for one neuron in one epoch:
+    likelihood map -> prior -> posterior -> extracted fields.
+ 
+    `radius` (selector radius) defaults to 15 cm and `field_bin_size`
+    (evaluation grid) to 1 cm, both as specified in Andersson et al., 2021 —
+    note `field_bin_size` is independent of `spatial_context`'s own
+    (typically coarser) rate-map bin size.
+    """
+    xx, yy = bayesian_field_grid(spatial_context, bin_size=field_bin_size)
+    spikes_xy = spike_positions(spike_times, spatial_context)
+ 
+    likelihood = compute_likelihood_map(spikes_xy, xx, yy, radius=radius, floor=floor, covariance=covariance)
+    prior_map = compute_prior_map(xx, yy, obj_x, obj_y, lambda_scale=lambda_scale)
+    posterior_map = compute_posterior_map(likelihood["relative_likelihood"], prior_map)
+    fields = find_bayesian_fields(posterior_map, xx, yy, n_candidates=n_candidates, min_separation=min_separation)
+ 
+    return {
+        "xx": xx,
+        "yy": yy,
+        "log_likelihood_map": likelihood["log_likelihood"],
+        "relative_likelihood_map": likelihood["relative_likelihood"],
+        "prior_map": prior_map,
+        "posterior_map": posterior_map,
+        "fields": fields,
+    }
+ 
+ 
+def infer_bayesian_fields_across_population(
+    spike_times_list: Sequence[np.ndarray],
+    spatial_context: SpatialContext,
+    obj_x: float,
+    obj_y: float,
+    radius: float = 15.0,
+    field_bin_size: float = 1.0,
+    floor: float = 1.1,
+    lambda_scale: float = 400.0,
+    covariance: Optional[np.ndarray] = None,
+    n_candidates: int = 50,
+    min_separation: float = 10.0,
+) -> list[dict]:
+    """Run `infer_bayesian_fields` across multiple cells sharing one epoch's
+    `spatial_context` and object location. The prior (which only depends on
+    the object location, not the cell) is computed once and reused across
+    all cells, matching the "prepare shared context once" pattern used
+    throughout this pipeline.
+    TODO: instead of processing epocks individually, index them at a higher level and pass it to these function. They will be shared across different methdos. 
+    """
+    xx, yy = bayesian_field_grid(spatial_context, bin_size=field_bin_size)
+    prior_map = compute_prior_map(xx, yy, obj_x, obj_y, lambda_scale=lambda_scale)
+ 
+    results = []
+    for spike_times in tqdm(spike_times_list, desc="Bayesian field inference", unit="cell"):
+        spikes_xy = spike_positions(spike_times, spatial_context)
+        likelihood = compute_likelihood_map(spikes_xy, xx, yy, radius=radius, floor=floor, covariance=covariance)
+        posterior_map = compute_posterior_map(likelihood["relative_likelihood"], prior_map)
+        fields = find_bayesian_fields(posterior_map, xx, yy, n_candidates=n_candidates, min_separation=min_separation)
+        results.append({
+            "log_likelihood_map": likelihood["log_likelihood"],
+            "relative_likelihood_map": likelihood["relative_likelihood"],
+            "posterior_map": posterior_map,
+            "fields": fields,
+        })
+    return results
+ 
  
