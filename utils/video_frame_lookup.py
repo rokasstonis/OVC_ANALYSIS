@@ -56,9 +56,10 @@ def format_annotation_preview(annotation_table: pd.DataFrame, max_rows: int = 50
         if "Seconds" in annotation_table.columns:
             summary_bits.append(f"Seconds={row['Seconds']}")
         for column_name in ("Message", "message", "Value.1", "Text", "text"):
-            if column_name in annotation_table.columns:
-                summary_bits.append(f"{column_name}={row[column_name]}")
-                break
+            if column_name not in annotation_table.columns:
+                continue
+            summary_bits.append(f"{column_name}={row[column_name]}")
+            break
         summary = ", ".join(summary_bits) if summary_bits else str(row.to_dict())
         lines.append(f"  {index}: {summary}")
     if len(annotation_table) > max_rows:
@@ -228,7 +229,7 @@ def read_frame(video_path: str | Path, frame_index: int) -> np.ndarray:
 def find_video_frame(annotation_row: pd.Series,
                      camera_table: pd.DataFrame,
                      video_data_table: pd.DataFrame,
-                     annotation_seconds_column: str = "Seconds") -> tuple[pd.Series, pd.Series, str, int, np.ndarray]:
+                     annotation_seconds_column: str = "Seconds") -> tuple[pd.Series, pd.Series, str, np.ndarray, int, int, int, str]:
     annotation_seconds = float(annotation_row[annotation_seconds_column])
     annotation_string = str(annotation_row['Value.1'])
     camera_seconds_column = _resolve_column(camera_table, ["Seconds"])
@@ -236,7 +237,6 @@ def find_video_frame(annotation_row: pd.Series,
 
     camera_row = _closest_row(camera_table, annotation_seconds, camera_seconds_column)
     camera_timestamp = int(camera_row[camera_timestamp_column])
-    hw_timestamp = camera_timestamp
 
     video_timestamp_column = _resolve_column(
         video_data_table,
@@ -249,6 +249,14 @@ def find_video_frame(annotation_row: pd.Series,
         ],
     )
     video_row = _closest_row(video_data_table, camera_timestamp, video_timestamp_column)
+    video_hw_timestamp_column = _resolve_column(
+        video_data_table,
+        ["hw_timestamp", "Value.ChunkData.Timestamp"],
+    )
+    video_hw_counter_column = _resolve_column(
+        video_data_table,
+        ["hw_counter", "Value.ChunkData.Counter"],
+    )
 
     video_path_column = _resolve_column(video_data_table, ["_path"])
     frame_column = _resolve_column(video_data_table, ["_frame"])
@@ -256,6 +264,8 @@ def find_video_frame(annotation_row: pd.Series,
     saved_path = str(video_row[video_path_column])
     # frame_index = frame_index_for_path(video_data_table, saved_path)
     n_frame = int(video_row[frame_column])
+    hw_timestamp = int(video_row[video_hw_timestamp_column])
+    hw_counter = int(video_row[video_hw_counter_column])
     frame = read_frame(saved_path, n_frame)
     frame_time = camera_row[camera_seconds_column]
 
@@ -266,4 +276,4 @@ def find_video_frame(annotation_row: pd.Series,
     # print(f"Absolute frame index={frame_index}")
     print(f"Displayed frame index={n_frame}")
 
-    return camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, annotation_string #frame_index,
+    return camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, hw_counter, annotation_string #frame_index,

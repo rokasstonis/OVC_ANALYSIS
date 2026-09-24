@@ -18,6 +18,8 @@ class ArenaBoundary:
     radius: int
     frame_index: int
     _frame: int
+    hw_timestamp: int
+    hw_counter: int
     timestamp_s: float
 
 
@@ -33,6 +35,8 @@ class ObjectAnnotation:
     cy: int
     frame_index: int
     _frame: int
+    hw_timestamp: int
+    hw_counter: int
     timestamp_s: float
     polygon: list[tuple[int, int]] = field(default_factory=list)
     video_path: str = ""
@@ -188,13 +192,17 @@ class AEONArenaRegister:
                  identity_choices: list[str] | None = None,
                  fps: float | None = None,
                  arena_boundary: Optional[ArenaBoundary] = None,
-                 annotation_info: str = ""):
+                 annotation_info: str = "",
+                 hw_timestamp: int = 0,
+                 hw_counter: int = 0):
 
         self.video_path = Path(video_path)
         self.frames = sorted(frames)
         self.identity_choices = identity_choices or self.IDENTITY_CHOICES
         self._provided_arena_boundary = arena_boundary
         self.annotation_info = annotation_info   # new
+        self.hw_timestamp = hw_timestamp
+        self.hw_counter = hw_counter
 
         self._cap: cv2.VideoCapture | None = None
         self._fps = fps if fps is not None else 30.0
@@ -323,6 +331,8 @@ class AEONArenaRegister:
                 self.registration.arena_boundary = ArenaBoundary(
                     cx=cx, cy=cy, radius=r,
                     frame_index=frame_idx, _frame=frame_idx,
+                    hw_timestamp=self.hw_timestamp,
+                    hw_counter=self.hw_counter,
                     timestamp_s=self._get_timestamp(frame_idx),
                 )
                 print(f'  [✓] Arena boundary saved: cx={cx}, cy={cy}, r={r} px')
@@ -456,6 +466,8 @@ class AEONArenaRegister:
                     cx=cx, cy=cy,
                     frame_index=state.current_frame_idx,
                     _frame=state.current_frame_idx,
+                    hw_timestamp=self.hw_timestamp,
+                    hw_counter=self.hw_counter,
                     timestamp_s=state.current_timestamp,
                     polygon=state.points.copy(),
                     video_path=str(self.video_path),
