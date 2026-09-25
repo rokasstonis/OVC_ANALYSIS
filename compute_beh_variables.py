@@ -8,12 +8,13 @@ import pandas as pd
 
 from utils.aeon_arena_register import AEONArenaRegister
 from utils.video_frame_lookup import (
-    format_annotation_preview,
     find_video_frame,
     load_video_data_table,
     prompt_for_annotation_indices,
     select_annotation,
+    load_annotation_table,
 )
+from utils.tracking_alignment import get_tracking_per_epoch
 
 
 def compute_head_direction_and_speed(tracks, node_names, fps):
@@ -39,24 +40,6 @@ def compute_head_direction_and_speed(tracks, node_names, fps):
         headDIrectionSpeed[mask] = headDIrectionSpeed[mask] + (2 * np.pi)
 
         return headDirection, headDIrectionSpeed
-
-
-def load_annotation_table(folder, heading):
-    """Load Environment message logs in chronological filename order."""
-    folder = Path(folder)
-    if not folder.is_dir():
-        raise NotADirectoryError(f"Not a directory: {folder}")
-
-    csv_files = sorted(folder.glob(f"{heading}_*.csv"))
-    if not csv_files:
-        raise FileNotFoundError(
-            f"No {heading} CSV files were found in {folder}"
-        )
-
-    return pd.concat(
-        (pd.read_csv(csv_file) for csv_file in csv_files),
-        ignore_index=True,
-    )
 
 def main():
     parser = argparse.ArgumentParser(description="Select an annotation, resolve the matching CameraTop frame, and display it for drawing.")
@@ -130,3 +113,9 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+#what do I want this function to do?
+#this function allows to annotate the location of arena boundaries and object/shelter location and the onset of their presentation via interactive gui.
+#this function also aligns the sleap tracking information with the universal harp clock
+#the function also performs some light processing of this aligned tracking infromation, calculating the head direction, velocity (need to add the calibration to make the coor transform function in the environmet). 
+#leave some room to any other behavioural data processing like escape or homing detection, directness of escape, exploration trajectories, etc. 

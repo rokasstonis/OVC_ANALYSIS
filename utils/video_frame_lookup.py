@@ -277,3 +277,20 @@ def find_video_frame(annotation_row: pd.Series,
     print(f"Displayed frame index={n_frame}")
 
     return camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, hw_counter, annotation_string #frame_index,
+
+def load_annotation_table(folder, heading):
+    """Load Environment message logs in chronological filename order."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise NotADirectoryError(f"Not a directory: {folder}")
+
+    csv_files = sorted(folder.glob(f"{heading}_*.csv"))
+    if not csv_files:
+        raise FileNotFoundError(
+            f"No {heading} CSV files were found in {folder}"
+        )
+
+    return pd.concat(
+        (pd.read_csv(csv_file) for csv_file in csv_files),
+        ignore_index=True,
+    )
