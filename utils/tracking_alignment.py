@@ -64,10 +64,10 @@ def generate_tracking_metadata(
 
 def get_tracking_ts(
     tracking_metadata: h5py.File,
-    video_data_table: pd.DataFrame,
+    camera_table: pd.DataFrame,
 ) -> np.ndarray:
     tracking_frame_count = tracking_metadata["tracks"].shape[-1]
-    video_frame_count = len(video_data_table)
+    video_frame_count = len(camera_table)
 
     if tracking_frame_count != video_frame_count:
         raise ValueError(
@@ -75,12 +75,12 @@ def get_tracking_ts(
             f"video rows ({video_frame_count})"
         )
 
-    return video_data_table["time"].to_numpy()
+    return camera_table["Seconds"].to_numpy()
 
 def get_harp_ts_per_epoch(
     combined_registration_path: Path,
     tracking_metadata: h5py.File,
-    video_data_table: pd.DataFrame,
+    camera_table: pd.DataFrame,
     output_folder: Path,
 ):
     with open(combined_registration_path) as registration_file:
@@ -103,11 +103,11 @@ def get_harp_ts_per_epoch(
         )
         hw_counter_range = np.arange(start_counter, end_counter)
 
-        epoch_rows = video_data_table[
-            video_data_table["hw_counter"].isin(hw_counter_range)
+        epoch_rows = camera_table[
+            camera_table["Value.ChunkData.FrameID"].isin(hw_counter_range)
         ]
-        epoch_times = epoch_rows["time"].to_numpy()
-        hw_counters = epoch_rows["hw_counter"].to_numpy()
+        epoch_times = epoch_rows["Seconds"].to_numpy()
+        hw_counters = epoch_rows["Value.ChunkData.FrameID"].to_numpy()
 
         epoch_sync = np.array([epoch_times, hw_counters]).T
         epoch_record = EpochSync(epoch_cat, epoch_name, epoch_sync)
@@ -124,11 +124,11 @@ def get_harp_ts_per_epoch(
 def get_tracking_per_epoch(
     tracking_metadata: h5py.File,
     epoch_sync_by_category: dict,
-    video_data_table: pd.DataFrame,
+    camera_table: pd.DataFrame,
     output_folder: Path,
 ):
     output_folder = Path(output_folder)
-    tracking_times = get_tracking_ts(tracking_metadata, video_data_table)
+    tracking_times = get_tracking_ts(tracking_metadata, camera_table)
     tracking_length = tracking_metadata["tracks"].shape[-1]
     tracking_data_names = [
         name
@@ -161,4 +161,5 @@ def get_tracking_per_epoch(
                 np.savez(category_folder / f"{epoch_name}_tracking{suffix}.npz", **tracking_subset)
     print(f"Saved tracking data for {len(epoch_sync_by_category)} experimental epochs to {output_folder}")
     return epoch_sync_by_category
-                
+
+#TODO: save all the timestamping as harp seconds!!!! to_do that need to get the whole csv, het the hw_counter range (Value.Chunk.FrameID) and save the corresponding seconds from the leftmost column called Seconds.
