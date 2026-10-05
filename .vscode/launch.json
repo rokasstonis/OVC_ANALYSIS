@@ -1,0 +1,35 @@
+{
+    // Use IntelliSense to learn about possible attributes.
+    // Hover to view descriptions of existing attributes.
+    // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
+    "version": "0.2.0",
+    "configurations": [
+    
+        {
+            "name": "Python Debugger: Current File",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "Compute behaviour variables",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/compute_beh_variables.py",
+            "console": "integratedTerminal",
+            "cwd": "${workspaceFolder}",
+            "python": "/home/rokas/anaconda3/envs/np2_pipeline/bin/python",
+            "args": [
+                "--video_path",
+                "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/aeon/data/raw/AEON3/experiment_beh/2026-08-31T151850Z/CameraTop",
+                "--annotation_path",
+                "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/aeon/data/raw/AEON3/experiment_beh/2026-08-31T151850Z/Environment",
+                "--registration_output_dir",
+                "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=branco/Rokas/Ephys/Results/Analysis/2026-08-31_001",
+                "--sleap_predictions_dir",
+                "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=branco/Rokas/Ephys/Results/Behaviour/2026-08-31_001/sleap_predictions"
+            ]
+        }
+    ]
+}

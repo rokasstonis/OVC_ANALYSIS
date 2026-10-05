@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from utils.aeon_arena_register import AEONArenaRegister
+from utils.aeon_arena_register import AEONArenaRegister, AEONArenaRegistration
 from utils.video_frame_lookup import (
     find_video_frame,
     load_video_data_table,
@@ -48,34 +48,39 @@ def main():
     parser.add_argument('--annotation_index', nargs='*', type=int, help='Optional row index or indices to select from the annotation CSV')
     parser.add_argument('--annotate', action='store_true', help='Launch interactive arena annotation UI for each selected frame')
     parser.add_argument('--registration_output_dir', type=Path, default=Path('.'), help='Directory for saved registration JSON files when --annotate is used')
+    parser.add_argument('--sleap_predictions_dir', type=Path, required=True, help='Directory containing SLEAP predictions for tracking data')
     args = parser.parse_args()
     args.registration_output_dir.mkdir(parents=True, exist_ok=True)
     combined_output = args.registration_output_dir / "combined_registration.json"
-
+    master_reg = None
+    
     annotation_table = load_annotation_table(args.annotation_path, heading='Environment_MessageLog')
     camera_table = load_annotation_table(args.video_path, heading='CameraTop')
     video_data_table = load_video_data_table(args.video_path)
 
-    selected_indices = args.annotation_index if args.annotation_index is not None else prompt_for_annotation_indices(annotation_table)
-    results = []
+    if combined_output.exists():
+            master_reg = AEONArenaRegistration.load(combined_output)
+            print(f"Loaded registration with {len(master_reg.objects)} objects from {combined_output}")
 
-    master_reg = None
+    else:
+        selected_indices = args.annotation_index if args.annotation_index is not None else prompt_for_annotation_indices(annotation_table)
+        results = []
 
-    for annotation_index in selected_indices:
-        annotation_row = select_annotation(annotation_table, annotation_index)
-        camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, hw_counter, annotation_string = find_video_frame(
-            annotation_row=annotation_row,
-            camera_table=camera_table,
-            video_data_table=video_data_table,
-        ) 
+        for annotation_index in selected_indices:
+            annotation_row = select_annotation(annotation_table, annotation_index)
+            camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, hw_counter, annotation_string = find_video_frame(
+                annotation_row=annotation_row,
+                camera_table=camera_table,
+                video_data_table=video_data_table,
+            ) 
 
-        window_name = f"Annotation {annotation_index}: {Path(saved_path).name}"
-        cv2.imshow(window_name, frame)
-        print("Press any key in the image window to continue to the next selection.")
-        cv2.waitKey(0)
-        cv2.destroyWindow(window_name)
+            window_name = f"Annotation {annotation_index}: {Path(saved_path).name}"
+            cv2.imshow(window_name, frame)
+            print("Press any key in the image window to continue to the next selection.")
+            cv2.waitKey(0)
+            cv2.destroyWindow(window_name)
 
-        if args.annotate:
+
             existing_boundary = master_reg.arena_boundary if master_reg is not None else None
             capture = cv2.VideoCapture(str(saved_path))
             capture.release()
@@ -104,10 +109,17 @@ def main():
 
         results.append((camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, hw_counter)) #frame_index,
 
-    if master_reg is not None:
-        master_reg.save(combined_output)
-        print(f"Saved combined registration with {len(master_reg.objects)} objects to {combined_output}")
-    cv2.destroyAllWindows()
+        if master_reg is not None:
+            master_reg.save(combined_output)
+            print(f"Saved combined registration with {len(master_reg.objects)} objects to {combined_output}")
+        cv2.destroyAllWindows()
+
+    get_tracking_per_epoch(
+        sleap_predictions_folder=args.sleap_predictions_dir,
+        combined_registration_file=combined_output,
+        camera_table=camera_table,
+        output_folder=args.registration_output_dir,
+    )
     return results
 
 

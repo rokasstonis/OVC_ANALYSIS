@@ -17,7 +17,16 @@ def generate_tracking_metadata(
     tracking_folder: Path,
     metadata_destination: Path,
 ):
-    files = sorted(tracking_folder.glob("*.h5"))
+    tracking_folder = Path(tracking_folder)
+    metadata_destination = Path(metadata_destination)
+    files = sorted(
+        file
+        for file in tracking_folder.glob("*.h5")
+        if file.resolve() != metadata_destination.resolve()
+    )
+    if not files:
+        raise FileNotFoundError(f"No tracking HDF5 files found in {tracking_folder}")
+
     datasets = ["tracks", "point_scores"]
     node_names = "node_names"
 
@@ -78,12 +87,12 @@ def get_tracking_ts(
     return camera_table["Seconds"].to_numpy()
 
 def get_harp_ts_per_epoch(
-    combined_registration_path: Path,
+    combined_registration_file: Path,
     tracking_metadata: h5py.File,
     camera_table: pd.DataFrame,
     output_folder: Path,
 ):
-    with open(combined_registration_path) as registration_file:
+    with open(combined_registration_file) as registration_file:
         combined_reg = json.load(registration_file)
 
     annotations = combined_reg.get("objects", [])
@@ -122,11 +131,23 @@ def get_harp_ts_per_epoch(
     return epoch_sync_by_category
 
 def get_tracking_per_epoch(
-    tracking_metadata: h5py.File,
-    epoch_sync_by_category: dict,
+    sleap_predictions_folder: Path,
+    combined_registration_file: Path,
     camera_table: pd.DataFrame,
     output_folder: Path,
 ):
+    tracking_metadata = generate_tracking_metadata(
+        tracking_folder=sleap_predictions_folder,
+        metadata_destination= sleap_predictions_folder / "tracking_metadata.h5",
+    )
+
+    epoch_sync_by_category = get_harp_ts_per_epoch(
+        combined_registration_file = combined_registration_file,
+        tracking_metadata=tracking_metadata,
+        camera_table=camera_table,
+        output_folder=output_folder,
+    )
+
     output_folder = Path(output_folder)
     tracking_times = get_tracking_ts(tracking_metadata, camera_table)
     tracking_length = tracking_metadata["tracks"].shape[-1]
@@ -151,15 +172,24 @@ def get_tracking_per_epoch(
                     mask = np.zeros(tracking_length, dtype=bool)
 
                 tracking_indices = np.flatnonzero(mask)
-                tracking_subset = {
-                    name: np.asarray(tracking_metadata[name][..., tracking_indices])
-                    for name in tracking_data_names
-                }
+                if tracking_indices.size:
+                    first_index = tracking_indices[0]
+                    last_index = tracking_indices[-1] + 1
+                    relative_indices = tracking_indices - first_index
+                    tracking_subset = {
+                        name: np.asarray(
+                            tracking_metadata[name][..., first_index:last_index]
+                        )[..., relative_indices]
+                        for name in tracking_data_names
+                    }
+                else:
+                    tracking_subset = {
+                        name: np.asarray(tracking_metadata[name][..., :0])
+                        for name in tracking_data_names
+                    }
                 epoch_record.tracking_data = tracking_subset
 
                 suffix = f"_{idx + 1}" if len(epoch_records) > 1 else ""
                 np.savez(category_folder / f"{epoch_name}_tracking{suffix}.npz", **tracking_subset)
     print(f"Saved tracking data for {len(epoch_sync_by_category)} experimental epochs to {output_folder}")
     return epoch_sync_by_category
-
-#TODO: save all the timestamping as harp seconds!!!! to_do that need to get the whole csv, het the hw_counter range (Value.Chunk.FrameID) and save the corresponding seconds from the leftmost column called Seconds.

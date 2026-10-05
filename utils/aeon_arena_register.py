@@ -57,6 +57,20 @@ class AEONArenaRegistration:
             'objects': [asdict(o) for o in self.objects],
         }
 
+    @classmethod
+    def load(cls, path: str | Path) -> "AEONArenaRegistration":
+        path = Path(path)
+        data = json.loads(path.read_text())
+        arena_boundary = data.get("arena_boundary")
+        return cls(
+            video_path=data["video_path"],
+            frames=data.get("frames", []),
+            arena_boundary=(
+                ArenaBoundary(**arena_boundary) if arena_boundary else None
+            ),
+            objects=[ObjectAnnotation(**annotation) for annotation in data.get("objects", [])],
+        )
+
     def save(self, path: str | Path):
         path = Path(path)
         path.write_text(json.dumps(self.to_dict(), indent=2))
