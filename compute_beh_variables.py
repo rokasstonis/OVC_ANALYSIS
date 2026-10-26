@@ -13,33 +13,8 @@ from utils.video_frame_lookup import (
     prompt_for_annotation_indices,
     select_annotation,
     load_annotation_table,
+    make_frame_time_lookup,
 )
-from utils.tracking_alignment import get_tracking_per_epoch
-
-
-def compute_head_direction_and_speed(tracks, node_names, fps):
-        """
-        This function computes the head direction and speed of the mouse. It does this by:
-        - taking the difference between the ears
-        - taking the arctan2 to compute the angle of the slope
-        - then normalizing the angle so that it stays within the range (-π, π]. As the rotation creates angles less than -π.
-        """
-
-        left_ear_xy = tracks[:, :, node_names.index('left_ear'), :]
-        right_ear_xy = tracks[:, :, node_names.index('right_ear'), :]
-
-        # New head direction calculation -----------------------------------------------------------------------------
-        hedDelta_x = left_ear_xy[:, 0, :].ravel() - right_ear_xy[:, 0, :].ravel()
-        hedDelta_y = left_ear_xy[:, 1, :].ravel() - right_ear_xy[:, 1, :].ravel()
-        headDirection = -(np.arctan2(hedDelta_y, hedDelta_x) + (np.pi / 2))  # Radians
-        mask = headDirection < -np.pi  
-        headDirection[mask] = headDirection[mask] + (2 * np.pi)
-
-        headDIrectionSpeed = np.diff(headDirection) * fps
-        mask = headDIrectionSpeed < -np.pi
-        headDIrectionSpeed[mask] = headDIrectionSpeed[mask] + (2 * np.pi)
-
-        return headDirection, headDIrectionSpeed
 
 def main():
     parser = argparse.ArgumentParser(description="Select an annotation, resolve the matching CameraTop frame, and display it for drawing.")
@@ -48,7 +23,6 @@ def main():
     parser.add_argument('--annotation_index', nargs='*', type=int, help='Optional row index or indices to select from the annotation CSV')
     parser.add_argument('--annotate', action='store_true', help='Launch interactive arena annotation UI for each selected frame')
     parser.add_argument('--registration_output_dir', type=Path, default=Path('.'), help='Directory for saved registration JSON files when --annotate is used')
-    parser.add_argument('--sleap_predictions_dir', type=Path, required=True, help='Directory containing SLEAP predictions for tracking data')
     args = parser.parse_args()
     args.registration_output_dir.mkdir(parents=True, exist_ok=True)
     combined_output = args.registration_output_dir / "combined_registration.json"
@@ -95,6 +69,7 @@ def main():
                 annotation_info=annotation_string,
                 hw_timestamp=hw_timestamp,
                 hw_counter=hw_counter,
+                frame_time_lookup=make_frame_time_lookup(video_data_table, camera_table, saved_path),
             )
             reg.run()
             
@@ -114,19 +89,8 @@ def main():
             print(f"Saved combined registration with {len(master_reg.objects)} objects to {combined_output}")
         cv2.destroyAllWindows()
 
-    get_tracking_per_epoch(
-        sleap_predictions_folder=args.sleap_predictions_dir,
-        combined_registration_file=combined_output,
-        camera_table=camera_table,
-        output_folder=args.registration_output_dir,
-    )
-
 
 if __name__ == "__main__":
     main()
 
-#what do I want this function to do?
-#this function allows to annotate the location of arena boundaries and object/shelter location and the onset of their presentation via interactive gui.
-#this function also aligns the sleap tracking information with the universal harp clock
-#the function also performs some light processing of this aligned tracking infromation, calculating the head direction, velocity (need to add the calibration to make the coor transform function in the environmet). 
-#leave some room to any other behavioural data processing like escape or homing detection, directness of escape, exploration trajectories, etc. 
+#this is completely repurposed, now this is only used for registering the introductiontime and location fo objects in the arena. 

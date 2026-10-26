@@ -278,6 +278,46 @@ def find_video_frame(annotation_row: pd.Series,
 
     return camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, hw_counter, annotation_string #frame_index,
 
+def make_frame_time_lookup(video_data_table: pd.DataFrame,
+                           camera_table: pd.DataFrame,
+                           saved_path: str | Path):
+    """Return lookup(frame_idx) -> (harp_seconds, hw_timestamp, hw_counter) for one video file.
+
+    frame_idx is the frame index within ``saved_path`` (the ``_frame`` column of the
+    video data table). The frame's hardware timestamp is matched to the nearest
+    CameraTop CSV row, whose ``Seconds`` (HARP clock), ``Value.ChunkData.Timestamp``
+    and ``Value.ChunkData.FrameID`` are returned.
+    """
+    path_column = _resolve_column(video_data_table, ["_path"])
+    frame_column = _resolve_column(video_data_table, ["_frame"])
+    video_hw_timestamp_column = _resolve_column(video_data_table, ["hw_timestamp", "Value.ChunkData.Timestamp"])
+
+    camera_seconds_column = _resolve_column(camera_table, ["Seconds"])
+    camera_timestamp_column = _resolve_column(camera_table, ["Value.ChunkData.Timestamp"])
+    camera_counter_column = _resolve_column(camera_table, ["Value.ChunkData.FrameID"])
+
+    # Filter to this video once; string comparison over the full table is slow.
+    video_rows = video_data_table[video_data_table[path_column].astype(str) == str(saved_path)]
+    if video_rows.empty:
+        raise ValueError(f"No video data rows found for path {saved_path}")
+    frames = pd.to_numeric(video_rows[frame_column], errors="coerce").to_numpy()
+    video_hw_timestamps = pd.to_numeric(video_rows[video_hw_timestamp_column], errors="coerce").to_numpy()
+
+    def lookup(frame_idx: int) -> tuple[float, int, int]:
+        matches = np.flatnonzero(frames == int(frame_idx))
+        if matches.size == 0:
+            raise ValueError(f"Frame {frame_idx} not found in video data for {saved_path}")
+        hw_timestamp = video_hw_timestamps[matches[0]]
+        camera_row = _closest_row(camera_table, hw_timestamp, camera_timestamp_column)
+        return (
+            float(camera_row[camera_seconds_column]),
+            int(camera_row[camera_timestamp_column]),
+            int(camera_row[camera_counter_column]),
+        )
+
+    return lookup
+
+
 def load_annotation_table(folder, heading):
     """Load Environment message logs in chronological filename order."""
     folder = Path(folder)

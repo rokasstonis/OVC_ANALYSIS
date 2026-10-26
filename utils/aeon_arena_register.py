@@ -4,7 +4,7 @@ import json
 import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Optional, List
+from typing import Callable, Optional, List
 import argparse
 
 import cv2
@@ -20,13 +20,13 @@ class ArenaBoundary:
     _frame: int
     hw_timestamp: int
     hw_counter: int
-    timestamp_s: float
+    timestamp_s: float     # HARP Seconds from the CameraTop table (older files: frame / fps)
 
 
 @dataclass
 class ObjectAnnotation:
     identity: str          # 'Shelter' | 'Object'
-    label: str             # user-supplied name
+    label: str             # '<identity> - <category>', e.g. 'Shelter - position 1'
     x: int
     y: int
     w: int
@@ -37,7 +37,7 @@ class ObjectAnnotation:
     _frame: int
     hw_timestamp: int
     hw_counter: int
-    timestamp_s: float
+    timestamp_s: float     # HARP Seconds from the CameraTop table (older files: frame / fps)
     polygon: list[tuple[int, int]] = field(default_factory=list)
     video_path: str = ""
 
@@ -196,9 +196,20 @@ class AEONArenaRegister:
         If provided, the arena boundary is considered already set and will not be drawn.
     annotation_info : str, optional
         Descriptive text (e.g., annotation index, timestamp, message) to display in window title.
+    frame_time_lookup : callable, optional
+        ``lookup(frame_idx) -> (harp_seconds, hw_timestamp, hw_counter)`` for this video
+        (see ``utils.video_frame_lookup.make_frame_time_lookup``). Used to store HARP Seconds
+        and the hardware values of the frame actually annotated. Without it, timestamps
+        fall back to frame / fps and the hw values passed to the constructor.
     """
 
-    IDENTITY_CHOICES = ['Shelter', 'Object']
+    # Categories offered per identity; 'other' (free text) is always appended.
+    CATEGORY_CHOICES = {
+        'Shelter': ['position 1', 'position 2', 'position 3', 'position sleep'],
+        'Object':  ['position 1', 'position 2', 'position 3'],
+    }
+    OTHER_CHOICE = 'other'
+    IDENTITY_CHOICES = list(CATEGORY_CHOICES)
 
     def __init__(self,
                  video_path: str | Path,
@@ -208,7 +219,8 @@ class AEONArenaRegister:
                  arena_boundary: Optional[ArenaBoundary] = None,
                  annotation_info: str = "",
                  hw_timestamp: int = 0,
-                 hw_counter: int = 0):
+                 hw_counter: int = 0,
+                 frame_time_lookup: Optional[Callable[[int], tuple[float, int, int]]] = None):
 
         self.video_path = Path(video_path)
         self.frames = sorted(frames)
@@ -217,6 +229,7 @@ class AEONArenaRegister:
         self.annotation_info = annotation_info   # new
         self.hw_timestamp = hw_timestamp
         self.hw_counter = hw_counter
+        self.frame_time_lookup = frame_time_lookup
 
         self._cap: cv2.VideoCapture | None = None
         self._fps = fps if fps is not None else 30.0
@@ -298,7 +311,15 @@ class AEONArenaRegister:
         return frame if ret else None
 
     def _get_timestamp(self, frame_idx: int) -> float:
+        """Seconds since the start of this video chunk (display only)."""
         return frame_idx / self._fps
+
+    def _frame_timing(self, frame_idx: int) -> tuple[float, int, int]:
+        """(HARP Seconds, hw_timestamp, hw_counter) for a frame of this video."""
+        if self.frame_time_lookup is not None:
+            return self.frame_time_lookup(frame_idx)
+        print('  [!] No frame_time_lookup given: storing frame/fps instead of HARP Seconds')
+        return self._get_timestamp(frame_idx), self.hw_timestamp, self.hw_counter
 
     # ── arena circle (unchanged except timestamp uses frame) ────────────────
 
@@ -342,12 +363,13 @@ class AEONArenaRegister:
                 cy = (state.start[1] + state.end[1]) // 2
                 r  = max(1, int(np.hypot(state.end[0] - state.start[0],
                                          state.end[1] - state.start[1]) / 2))
+                seconds, hw_timestamp, hw_counter = self._frame_timing(frame_idx)
                 self.registration.arena_boundary = ArenaBoundary(
                     cx=cx, cy=cy, radius=r,
                     frame_index=frame_idx, _frame=frame_idx,
-                    hw_timestamp=self.hw_timestamp,
-                    hw_counter=self.hw_counter,
-                    timestamp_s=self._get_timestamp(frame_idx),
+                    hw_timestamp=hw_timestamp,
+                    hw_counter=hw_counter,
+                    timestamp_s=seconds,
                 )
                 print(f'  [✓] Arena boundary saved: cx={cx}, cy={cy}, r={r} px')
                 cv2.destroyWindow(win)
@@ -401,7 +423,7 @@ class AEONArenaRegister:
             # Show current frame/timestamp
             cv2.putText(
                 display,
-                f'Frame {state.current_frame_idx}  t={state.current_timestamp:.3f}s  (base: {base_frame_idx})',
+                f'Frame {state.current_frame_idx}  chunk t={state.current_timestamp:.3f}s  (base: {base_frame_idx})',
                 (8, display.shape[0] - 12),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA
             )
@@ -470,8 +492,12 @@ class AEONArenaRegister:
                 w, h = x1 - x0, y1 - y0
                 cx, cy = x0 + w // 2, y0 + h // 2
 
-                identity = self._prompt_identity()
-                label = self._prompt_label(identity)
+                category = self._prompt_category()
+                if category is None:
+                    print('  [–] Category selection cancelled; polygon kept, press ENTER to retry')
+                    continue
+                identity, label = category
+                seconds, hw_timestamp, hw_counter = self._frame_timing(state.current_frame_idx)
 
                 ann = ObjectAnnotation(
                     identity=identity,
@@ -480,96 +506,120 @@ class AEONArenaRegister:
                     cx=cx, cy=cy,
                     frame_index=state.current_frame_idx,
                     _frame=state.current_frame_idx,
-                    hw_timestamp=self.hw_timestamp,
-                    hw_counter=self.hw_counter,
-                    timestamp_s=state.current_timestamp,
+                    hw_timestamp=hw_timestamp,
+                    hw_counter=hw_counter,
+                    timestamp_s=seconds,
                     polygon=state.points.copy(),
                     video_path=str(self.video_path),
                 )
                 frame_objects.append(ann)
                 print(f'  [✓] {label} ({identity}) saved at frame {state.current_frame_idx} '
-                      f'(t={state.current_timestamp:.3f}s) with {len(state.points)} vertices')
+                      f'(HARP Seconds={seconds:.6f}, hw_counter={hw_counter}) with {len(state.points)} vertices')
                 state.points.clear()
 
-    # ── terminal prompts (unchanged) ────────────────────────────────────────
+    # ── category prompt ─────────────────────────────────────────────────────
 
-    def _prompt_identity(self) -> str:
-        choices = self.identity_choices
-        prompt = '  Identity [' + '/'.join(
-            f'{i+1}={c}' for i, c in enumerate(choices)) + ']: '
+    def _category_options(self, identity: str) -> list[str]:
+        return list(self.CATEGORY_CHOICES.get(identity, [])) + [self.OTHER_CHOICE]
+
+    @staticmethod
+    def _format_label(identity: str, category: str) -> str:
+        return f'{identity} - {category}'
+
+    def _prompt_category(self) -> tuple[str, str] | None:
+        """Ask for identity + category. Returns (identity, label), or None if cancelled."""
         if sys.stdin is not None and sys.stdin.isatty():
-            while True:
-                raw = input(prompt).strip()
-                if raw.isdigit() and 1 <= int(raw) <= len(choices):
-                    return choices[int(raw) - 1]
-                for c in choices:
-                    if raw.lower() == c.lower():
-                        return c
-                print(f'  Please enter one of: {", ".join(choices)} or its number')
+            return self._prompt_category_terminal()
+        return self._prompt_category_dialog()
 
-        try:
-            import tkinter as tk
-            from tkinter import ttk
-        except ImportError as exc:
-            raise RuntimeError(
-                'Interactive stdin is unavailable and tkinter is not installed. '
-                'Run from a terminal or install tkinter support.'
-            ) from exc
-
-        selection = {'value': choices[0]}
-        dialog = tk.Tk()
-        dialog.title('Select identity')
-        dialog.geometry('320x140')
-        dialog.resizable(False, False)
-
-        tk.Label(dialog, text='Choose object identity:').pack(anchor='w', padx=12, pady=(12, 6))
-        combo = ttk.Combobox(dialog, values=choices, state='readonly')
-        combo.pack(fill='x', padx=12)
-        combo.current(0)
-
-        def accept() -> None:
-            selection['value'] = combo.get() or choices[0]
-            dialog.destroy()
-
-        button_frame = tk.Frame(dialog)
-        button_frame.pack(fill='x', padx=12, pady=12)
-        tk.Button(button_frame, text='OK', command=accept).pack(side='right')
-        tk.Button(button_frame, text='Cancel', command=dialog.destroy).pack(side='right', padx=(0, 8))
-
-        dialog.bind('<Return>', lambda event: accept())
-        dialog.mainloop()
-        return selection['value']
-
-    def _prompt_label(self, identity: str) -> str:
-        prompt = f'  Label (default: {identity}): '
-        if sys.stdin is not None and sys.stdin.isatty():
+    @staticmethod
+    def _choose_in_terminal(title: str, options: list[str]) -> str:
+        prompt = f'  {title} [' + ' / '.join(f'{i+1}={o}' for i, o in enumerate(options)) + ']: '
+        while True:
             raw = input(prompt).strip()
-            return raw if raw else identity
+            if raw.isdigit() and 1 <= int(raw) <= len(options):
+                return options[int(raw) - 1]
+            for option in options:
+                if raw.lower() == option.lower():
+                    return option
+            print(f'  Please enter one of: {", ".join(options)} or its number')
 
+    def _prompt_category_terminal(self) -> tuple[str, str]:
+        identity = self._choose_in_terminal('Identity', self.identity_choices)
+        category = self._choose_in_terminal(f'{identity} category', self._category_options(identity))
+        if category == self.OTHER_CHOICE:
+            category = ''
+            while not category:
+                category = input(f'  Describe the {identity.lower()} (free text): ').strip()
+                if not category:
+                    print('  Description cannot be empty')
+        return identity, self._format_label(identity, category)
+
+    def _prompt_category_dialog(self) -> tuple[str, str] | None:
         try:
             import tkinter as tk
+            from tkinter import messagebox
         except ImportError as exc:
             raise RuntimeError(
                 'Interactive stdin is unavailable and tkinter is not installed. '
                 'Run from a terminal or install tkinter support.'
             ) from exc
 
-        result = {'value': identity}
+        identities = self.identity_choices
+        result: dict[str, tuple[str, str] | None] = {'value': None}
+
         dialog = tk.Tk()
-        dialog.title('Enter label')
-        dialog.geometry('360x150')
+        dialog.title('Select category')
         dialog.resizable(False, False)
 
-        tk.Label(dialog, text='Label for the selected object:').pack(anchor='w', padx=12, pady=(12, 6))
-        entry = tk.Entry(dialog)
-        entry.pack(fill='x', padx=12)
-        entry.insert(0, identity)
-        entry.select_range(0, tk.END)
-        entry.focus_set()
+        identity_var = tk.StringVar(dialog, value=identities[0])
+        category_var = tk.StringVar(dialog)
+
+        identity_frame = tk.LabelFrame(dialog, text='Identity')
+        identity_frame.pack(fill='x', padx=12, pady=(12, 6))
+        category_frame = tk.LabelFrame(dialog, text='Category')
+        category_frame.pack(fill='x', padx=12, pady=6)
+
+        other_frame = tk.Frame(dialog)
+        other_frame.pack(fill='x', padx=12, pady=6)
+        tk.Label(other_frame, text='Other (type in):').pack(side='left')
+        other_entry = tk.Entry(other_frame, width=30)
+        other_entry.pack(side='left', fill='x', expand=True, padx=(8, 0))
+
+        def on_category_change() -> None:
+            if category_var.get() == self.OTHER_CHOICE:
+                other_entry.config(state='normal')
+                other_entry.focus_set()
+            else:
+                other_entry.config(state='normal')
+                other_entry.delete(0, tk.END)
+                other_entry.config(state='disabled')
+
+        def rebuild_categories() -> None:
+            for widget in category_frame.winfo_children():
+                widget.destroy()
+            options = self._category_options(identity_var.get())
+            category_var.set(options[0])
+            for option in options:
+                tk.Radiobutton(category_frame, text=option, variable=category_var, value=option,
+                               command=on_category_change).pack(anchor='w', padx=6)
+            on_category_change()
+
+        for identity in identities:
+            tk.Radiobutton(identity_frame, text=identity, variable=identity_var, value=identity,
+                           command=rebuild_categories).pack(side='left', padx=6)
+        rebuild_categories()
 
         def accept() -> None:
-            raw = entry.get().strip()
-            result['value'] = raw if raw else identity
+            identity = identity_var.get()
+            category = category_var.get()
+            if category == self.OTHER_CHOICE:
+                category = other_entry.get().strip()
+                if not category:
+                    messagebox.showerror('Missing description',
+                                         'Type a description for "other".', parent=dialog)
+                    return
+            result['value'] = (identity, self._format_label(identity, category))
             dialog.destroy()
 
         button_frame = tk.Frame(dialog)
@@ -578,6 +628,7 @@ class AEONArenaRegister:
         tk.Button(button_frame, text='Cancel', command=dialog.destroy).pack(side='right', padx=(0, 8))
 
         dialog.bind('<Return>', lambda event: accept())
+        dialog.bind('<Escape>', lambda event: dialog.destroy())
         dialog.mainloop()
         return result['value']
 
