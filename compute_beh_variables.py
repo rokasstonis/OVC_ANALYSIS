@@ -120,7 +120,6 @@ def main():
         camera_table=camera_table,
         output_folder=args.registration_output_dir,
     )
-    return results
 
 
 if __name__ == "__main__":

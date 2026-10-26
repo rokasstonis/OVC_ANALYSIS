@@ -184,7 +184,10 @@ def get_tracking_per_epoch(
                     }
                 else:
                     tracking_subset = {
-                        name: np.asarray(tracking_metadata[name][..., :0])
+                        name: np.empty(
+                            tracking_metadata[name].shape[:-1] + (0,),
+                            dtype=tracking_metadata[name].dtype,
+                        )
                         for name in tracking_data_names
                     }
                 epoch_record.tracking_data = tracking_subset
