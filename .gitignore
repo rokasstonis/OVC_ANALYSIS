@@ -1,3 +1,7 @@
 test_delete.ipynb
 zharklys.py
 arena_registration_idx_*.json
+
+# DataJoint credentials (see datajoint.json)
+.secrets/
+.env
