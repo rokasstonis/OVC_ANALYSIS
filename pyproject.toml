@@ -3,37 +3,53 @@ name = "ovc-analysis"
 version = "0.1.0"
 requires-python = "==3.11.*"
 dependencies = [
-    "dartsort==0.5.24",
+    # DataJoint access to the aeon_foragingOVC_* schemas. aeon-mecha's base install is
+    # database-only; its spike_sorting extra (CUDA, PySide6<6.8) is deliberately left out.
+    "aeon-mecha[pynapple]",
+    "datajoint>=2.3.2",
     "dask==2026.3.0",
-    "dredge-ephys==0.3.0",
-    "faiss-cpu==1.13.2",
     "h5py==3.16.0",
     "harp-python==0.4.1",
     "ipykernel==7.2.0",
     "jupyterlab==4.5.6",
     "kdepy==1.1.12",
-    "kilosort==4.1.7",
     "matplotlib==3.10.8",
     "neo==0.14.4",
     "numpy==2.4.3",
     "opencv-python-headless>=5.0.0.93",
     "pandas==2.3.3",
-    "phy==1.0.9",
     "plotly==6.6.0",
     "probeinterface==0.3.2",
     "pynapple==0.11.4",
     "pynwb==4.2.0",
-    "pyqtgraph==0.14.0",
-    "pyside6==6.11.0",
     "scikit-learn==1.7.2",
     "scipy==1.17.1",
     "seaborn==0.13.2",
     "spikeinterface==0.104.2",
-    "spikeinterface-gui==0.13.1",
     "statsmodels==0.14.6",
     "swc-aeon==0.2.0",
-    "torch==2.7.1",
     "tqdm==4.67.3",
     "xarray==2026.7.0",
     "zarr==2.18.7",
 ]
+
+[dependency-groups]
+# Spike sorting / curation tools, not imported by the analysis code: `uv sync --group sorting`
+sorting = [
+    "dartsort==0.5.24",
+    "dredge-ephys==0.3.0",
+    "faiss-cpu==1.13.2",
+    "kilosort==4.1.7",
+    "phy==1.0.9",
+    "pyqtgraph==0.14.0",
+    "pyside6==6.11.0",
+    "spikeinterface-gui==0.13.1",
+    "torch==2.7.1",
+]
+
+[tool.uv.sources]
+aeon-mecha = { git = "https://github.com/SainsburyWellcomeCentre/aeon_mecha.git", branch = "my-changes" }
+
+[tool.uv]
+# aeon-mecha requests swc-aeon from its git main (reports 0.1.1.devN); use the PyPI release this code uses
+override-dependencies = ["swc-aeon==0.2.0"]
