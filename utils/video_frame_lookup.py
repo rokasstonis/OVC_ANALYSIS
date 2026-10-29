@@ -56,9 +56,10 @@ def format_annotation_preview(annotation_table: pd.DataFrame, max_rows: int = 50
         if "Seconds" in annotation_table.columns:
             summary_bits.append(f"Seconds={row['Seconds']}")
         for column_name in ("Message", "message", "Value.1", "Text", "text"):
-            if column_name in annotation_table.columns:
-                summary_bits.append(f"{column_name}={row[column_name]}")
-                break
+            if column_name not in annotation_table.columns:
+                continue
+            summary_bits.append(f"{column_name}={row[column_name]}")
+            break
         summary = ", ".join(summary_bits) if summary_bits else str(row.to_dict())
         lines.append(f"  {index}: {summary}")
     if len(annotation_table) > max_rows:
@@ -228,7 +229,7 @@ def read_frame(video_path: str | Path, frame_index: int) -> np.ndarray:
 def find_video_frame(annotation_row: pd.Series,
                      camera_table: pd.DataFrame,
                      video_data_table: pd.DataFrame,
-                     annotation_seconds_column: str = "Seconds") -> tuple[pd.Series, pd.Series, str, int, np.ndarray]:
+                     annotation_seconds_column: str = "Seconds") -> tuple[pd.Series, pd.Series, str, np.ndarray, int, int, int, str]:
     annotation_seconds = float(annotation_row[annotation_seconds_column])
     annotation_string = str(annotation_row['Value.1'])
     camera_seconds_column = _resolve_column(camera_table, ["Seconds"])
@@ -236,7 +237,6 @@ def find_video_frame(annotation_row: pd.Series,
 
     camera_row = _closest_row(camera_table, annotation_seconds, camera_seconds_column)
     camera_timestamp = int(camera_row[camera_timestamp_column])
-    hw_timestamp = camera_timestamp
 
     video_timestamp_column = _resolve_column(
         video_data_table,
@@ -249,6 +249,14 @@ def find_video_frame(annotation_row: pd.Series,
         ],
     )
     video_row = _closest_row(video_data_table, camera_timestamp, video_timestamp_column)
+    video_hw_timestamp_column = _resolve_column(
+        video_data_table,
+        ["hw_timestamp", "Value.ChunkData.Timestamp"],
+    )
+    video_hw_counter_column = _resolve_column(
+        video_data_table,
+        ["hw_counter", "Value.ChunkData.Counter"],
+    )
 
     video_path_column = _resolve_column(video_data_table, ["_path"])
     frame_column = _resolve_column(video_data_table, ["_frame"])
@@ -256,6 +264,8 @@ def find_video_frame(annotation_row: pd.Series,
     saved_path = str(video_row[video_path_column])
     # frame_index = frame_index_for_path(video_data_table, saved_path)
     n_frame = int(video_row[frame_column])
+    hw_timestamp = int(video_row[video_hw_timestamp_column])
+    hw_counter = int(video_row[video_hw_counter_column])
     frame = read_frame(saved_path, n_frame)
     frame_time = camera_row[camera_seconds_column]
 
@@ -266,4 +276,61 @@ def find_video_frame(annotation_row: pd.Series,
     # print(f"Absolute frame index={frame_index}")
     print(f"Displayed frame index={n_frame}")
 
-    return camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, annotation_string #frame_index,
+    return camera_row, video_row, saved_path, frame, n_frame, hw_timestamp, hw_counter, annotation_string #frame_index,
+
+def make_frame_time_lookup(video_data_table: pd.DataFrame,
+                           camera_table: pd.DataFrame,
+                           saved_path: str | Path):
+    """Return lookup(frame_idx) -> (harp_seconds, hw_timestamp, hw_counter) for one video file.
+
+    frame_idx is the frame index within ``saved_path`` (the ``_frame`` column of the
+    video data table). The frame's hardware timestamp is matched to the nearest
+    CameraTop CSV row, whose ``Seconds`` (HARP clock), ``Value.ChunkData.Timestamp``
+    and ``Value.ChunkData.FrameID`` are returned.
+    """
+    path_column = _resolve_column(video_data_table, ["_path"])
+    frame_column = _resolve_column(video_data_table, ["_frame"])
+    video_hw_timestamp_column = _resolve_column(video_data_table, ["hw_timestamp", "Value.ChunkData.Timestamp"])
+
+    camera_seconds_column = _resolve_column(camera_table, ["Seconds"])
+    camera_timestamp_column = _resolve_column(camera_table, ["Value.ChunkData.Timestamp"])
+    camera_counter_column = _resolve_column(camera_table, ["Value.ChunkData.FrameID"])
+
+    # Filter to this video once; string comparison over the full table is slow.
+    video_rows = video_data_table[video_data_table[path_column].astype(str) == str(saved_path)]
+    if video_rows.empty:
+        raise ValueError(f"No video data rows found for path {saved_path}")
+    frames = pd.to_numeric(video_rows[frame_column], errors="coerce").to_numpy()
+    video_hw_timestamps = pd.to_numeric(video_rows[video_hw_timestamp_column], errors="coerce").to_numpy()
+
+    def lookup(frame_idx: int) -> tuple[float, int, int]:
+        matches = np.flatnonzero(frames == int(frame_idx))
+        if matches.size == 0:
+            raise ValueError(f"Frame {frame_idx} not found in video data for {saved_path}")
+        hw_timestamp = video_hw_timestamps[matches[0]]
+        camera_row = _closest_row(camera_table, hw_timestamp, camera_timestamp_column)
+        return (
+            float(camera_row[camera_seconds_column]),
+            int(camera_row[camera_timestamp_column]),
+            int(camera_row[camera_counter_column]),
+        )
+
+    return lookup
+
+
+def load_annotation_table(folder, heading):
+    """Load Environment message logs in chronological filename order."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise NotADirectoryError(f"Not a directory: {folder}")
+
+    csv_files = sorted(folder.glob(f"{heading}_*.csv"))
+    if not csv_files:
+        raise FileNotFoundError(
+            f"No {heading} CSV files were found in {folder}"
+        )
+
+    return pd.concat(
+        (pd.read_csv(csv_file) for csv_file in csv_files),
+        ignore_index=True,
+    )

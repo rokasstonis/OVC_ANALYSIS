@@ -1,0 +1,52 @@
+{
+  "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/aeon/data/raw/AEON3/experiment_beh/2026-08-31T151850Z/CameraTop/CameraTop_2026-09-02T17-00-00.avi",
+  "frames": [
+    101790
+  ],
+  "arena_boundary": {
+    "cx": 715,
+    "cy": 543,
+    "radius": 501,
+    "frame_index": 101790,
+    "_frame": 101790,
+    "hw_timestamp": 1646894226664272,
+    "hw_counter": 23898039,
+    "timestamp_s": 2035.8
+  },
+  "objects": [
+    {
+      "identity": "Shelter",
+      "label": "Position 1",
+      "x": 773,
+      "y": 285,
+      "w": 110,
+      "h": 91,
+      "cx": 828,
+      "cy": 330,
+      "frame_index": 101790,
+      "_frame": 101790,
+      "hw_timestamp": 1646894226664272,
+      "hw_counter": 23898039,
+      "timestamp_s": 2035.8,
+      "polygon": [
+        [
+          790,
+          285
+        ],
+        [
+          883,
+          337
+        ],
+        [
+          861,
+          376
+        ],
+        [
+          773,
+          322
+        ]
+      ],
+      "video_path": "/run/user/1000/gvfs/smb-share:server=ceph-gw02.hpc.swc.ucl.ac.uk,share=aeon/aeon/data/raw/AEON3/experiment_beh/2026-08-31T151850Z/CameraTop/CameraTop_2026-09-02T17-00-00.avi"
+    }
+  ]
+}

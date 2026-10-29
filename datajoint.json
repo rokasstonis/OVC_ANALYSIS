@@ -1,0 +1,15 @@
+{
+  "database": {
+    "host": "127.0.0.1",
+    "port": 3307,
+    "reconnect": true,
+    "database_prefix": "aeon_foragingOVC_"
+  },
+  "stores": {
+    "dj_store": {
+      "protocol": "file",
+      "location": "/Volumes/aeon/aeon/dj_store",
+      "stage": "/Volumes/aeon/aeon/dj_store"
+    }
+  }
+}
