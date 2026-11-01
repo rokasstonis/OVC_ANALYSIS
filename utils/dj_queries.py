@@ -19,6 +19,8 @@ import numpy as np
 import pandas as pd
 
 SCHEMA_PREFIX = "aeon_foragingOVC_"
+GOOD = "good"
+GLOBAL_UNIT_KEY = ["subject", "insertion_number", "global_unit"]
 
 
 def connect(prefix=SCHEMA_PREFIX):
@@ -48,15 +50,26 @@ def _ts(t):
     return pd.Timestamp(t).tz_localize(None).to_pydatetime()
 
 
-def labelled_blocks(db, experiment_name, labels):
-    """Set of (block_start, electrode_group, global_unit) whose unit has one of `labels` in that block."""
+def unit_labels(db, experiment_name):
+    """Matched units per block with bombcell_label (as stored, per block) and effective_label: 'good' in every
+    block of a global unit that bombcell labels good in any of its blocks, otherwise the block's own label."""
     exp = {"experiment_name": experiment_name}
     units = pd.DataFrame((db.spike_sorting.UnitMatching.Unit & exp).proj("global_unit").to_dicts())
     lab = pd.DataFrame((db.bombcell.BombcellLabel.Unit & exp).proj("bombcell_label").to_dicts())
     if units.empty or lab.empty:
-        return set()
-    units = units.merge(lab, on=[c for c in units.columns if c in lab.columns])
-    units = units[units["bombcell_label"].isin(labels)]
+        return pd.DataFrame(columns=["block_start", "electrode_group", "global_unit", "bombcell_label",
+                                     "effective_label"])
+    units = units.merge(lab, on=[c for c in units.columns if c in lab.columns], how="left")
+    good = units.groupby(GLOBAL_UNIT_KEY)["bombcell_label"].transform(lambda s: (s == GOOD).any())
+    units["effective_label"] = units["bombcell_label"].mask(good, GOOD)
+    return units
+
+
+def labelled_blocks(db, experiment_name, labels):
+    """Set of (block_start, electrode_group, global_unit) whose unit's effective label (see unit_labels) is one of
+    `labels`; for ["good"], every block of a global unit that is good in any block."""
+    units = unit_labels(db, experiment_name)
+    units = units[units["effective_label"].isin(labels)]
     return set(zip(units["block_start"], units["electrode_group"], units["global_unit"]))
 
 
@@ -65,7 +78,8 @@ def spikes_between(db, experiment_name, start, end, labels=None):
 
     Returns {(electrode_group, global_unit): datetime64[ns] array}, sorted. Each ephys chunk's spikes
     come from the one block that owns it, so block overlaps are not double counted. With `labels`
-    (bombcell, e.g. ["good"]) a unit's spikes are kept only from blocks where it has one of them.
+    (bombcell, e.g. ["good"]) a unit's spikes are kept only from blocks where its effective label is one
+    of them; a global unit good in any block is good in all of them (unit_labels).
     Only the ephys chunks overlapping [start, end] are fetched.
     """
     exp = {"experiment_name": experiment_name}
