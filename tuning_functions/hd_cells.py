@@ -42,7 +42,9 @@ Transitions  landmark_transitions: consecutive landmark configurations A -> B (n
          taking part, for each of LIGHTS, caching each period's results on disk (CACHE_DIR); transition_changes
          classifies each unit tested in both A and B and an HD cell in at least one: kept (HD in both, preferred
          direction within MAX_SHIFT_DEG), shifted (HD in both, further), gained (untuned -> HD), lost (HD -> untuned);
-         plot_transition_changes pools them within (shelter -> shelter, object -> object) and across categories.
+         plot_transition_changes pools them within (shelter -> shelter, object -> object) and across categories,
+         plot_transition_shifts shows each unit's change of preferred direction per transition (did the HD cells
+         rotate together?) and plot_transition_units the A / B tuning curves of chosen units (cached with the results).
 """
 
 import hashlib
@@ -89,6 +91,8 @@ POOLS = ["within", "across"]
 TYPES = ["shelter → shelter", "object → object", "shelter → object", "object → shelter"]
 OUTCOMES = ["kept", "shifted", "gained", "lost"]
 OUTCOME_COLOURS = {"kept": "#848383", "shifted": "#d95926", "gained": "#199e70", "lost": "#005ec9"}  # CVD-checked on black
+AB_COLOURS = ("#3987e5", "#c98500")   # tuning curves in A (before) and B (after) a transition, CVD-checked on black
+TRANSITION_KEY = ["experiment", "from_landmark", "from_instance", "to_landmark", "to_instance"]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -480,9 +484,11 @@ def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=No
 
     Slow the first time: spikes are fetched period by period. Each period's results are saved to
     cache_dir/<experiment>__<settings hash>.pkl as soon as they are computed (the hash covers every setting that
-    changes them), so an interrupted run resumes where it stopped and a finished one loads in seconds.
-    Returns (units, summary): one row per unit x period x light (experiment, landmark, instance, light, IDs and the
-    hd_tuning columns; no block_units), and one row per period x light (the hd_tuning summary)."""
+    changes them), so an interrupted run resumes where it stopped and a finished one loads in seconds. Periods cached
+    before tuning curves were stored are recomputed (their old rows stay until then).
+    Returns (units, summary): one row per unit x period x light (experiment, landmark, instance, light, IDs, the
+    hd_tuning columns and tuning_curve: Hz per head-direction bin, unsmoothed, tested units only; no block_units),
+    and one row per period x light (the hd_tuning summary)."""
     db = _db(db)
     experiments = [experiments] if isinstance(experiments, str) else list(experiments)
     if transitions is None:
@@ -500,12 +506,16 @@ def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=No
         seq = landmark_sequence(exp, db).set_index(["landmark", "instance"])
         path = Path(cache_dir) / f"{exp}__{tag}.pkl"
         cache = pd.read_pickle(path) if path.exists() else {"units": pd.DataFrame(), "summary": pd.DataFrame()}
-        done = set(zip(cache["summary"]["landmark"], cache["summary"]["instance"])) if len(cache["summary"]) else set()
+        s = cache["summary"]
+        ok = s["curves"].eq(True) if "curves" in s else pd.Series(False, index=s.index)  # older caches: no curves
+        cached = set(zip(s["landmark"], s["instance"])) if len(s) else set()
+        done = set(zip(s["landmark"][ok], s["instance"][ok])) if len(s) else set()
         todo = sorted(needed - done, key=lambda k: seq.loc[k, "sole_start"])
         if verbose:
             hours = sum(seq.loc[k, "sole_h"] for k in todo)
+            stale = len(needed & cached - done)
             print(f"{exp}: {len(needed)} periods, {len(needed) - len(todo)} cached, {len(todo)} to compute "
-                  f"({hours:.1f} h of recording) -> {path}")
+                  f"({hours:.1f} h of recording{f'; {stale} cached without tuning curves' if stale else ''}) -> {path}")
         for lm, inst in todo:
             t0 = time.time()
             sess = load_session(exp, periods=(lm, int(inst)), labels=labels, db=db, verbose=verbose)
@@ -515,10 +525,13 @@ def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=No
                               min_speed=min_speed, n_shuffles=n_shuffles, restrict=seq.loc[(lm, inst), "sole"],
                               verbose=verbose)
                 key = {"experiment": exp, "landmark": lm, "instance": int(inst), "light": light}
-                new_units.append(r.units.drop(columns="block_units").assign(**key))
-                new_summary.append({**key, **r.summary.drop(["experiment", "light"]).to_dict()})
-            cache = {"units": pd.concat([d for d in (cache["units"], *new_units) if len(d)], ignore_index=True),
-                     "summary": pd.concat([d for d in (cache["summary"], pd.DataFrame(new_summary)) if len(d)],
+                tc = {} if r.tuning_curves is None else dict(zip(r.tuning_curves["unit"].values, r.tuning_curves.values))
+                new_units.append(r.units.drop(columns="block_units")
+                                 .assign(**key, tuning_curve=r.units["uid"].map(lambda uid: tc.get(uid))))
+                new_summary.append({**key, **r.summary.drop(["experiment", "light"]).to_dict(), "curves": True})
+            other = lambda d: d[~(d["landmark"].eq(lm) & d["instance"].eq(inst))] if len(d) else d  # drops stale rows
+            cache = {"units": pd.concat([d for d in (other(cache["units"]), *new_units) if len(d)], ignore_index=True),
+                     "summary": pd.concat([d for d in (other(cache["summary"]), pd.DataFrame(new_summary)) if len(d)],
                                           ignore_index=True)}
             path.parent.mkdir(parents=True, exist_ok=True)
             pd.to_pickle(cache, path)
@@ -665,4 +678,116 @@ def plot_transition_changes(changes, by="pool", lights=LIGHTS):
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", ncol=2, frameon=False, fontsize=8)
     fig.tight_layout(rect=(0, 0, 1, 0.86))
+    return fig
+
+
+def _period_name(landmark, instance, short=False):
+    return f"{landmark[0]}{landmark.split()[-1]}#{instance}" if short else f"{landmark} #{instance}"  # S1#0 / Shelter 1 #0
+
+
+def _transition_name(key, short=False):
+    experiment, lm_a, inst_a, lm_b, inst_b = key
+    date = re.search(r"\d{4}-(\d{2}-\d{2})", experiment)
+    return (f"{date.group(1) if date else experiment}  {_period_name(lm_a, inst_a, short)} → "
+            f"{_period_name(lm_b, inst_b, short)}")
+
+
+def plot_transition_shifts(changes, lights=LIGHTS, min_units=3):
+    """Change of preferred direction (B - A) of every unit that is an HD cell in both configurations: one row per
+    transition (in time order within each experiment), one panel per light condition, a dot per unit (kept /
+    shifted; the shaded band is "kept"). With at least min_units such units the white tick marks the circular mean
+    of the changes and R is their mean resultant length: R near 1 = the HD cells rotated together by that angle,
+    near 0 = unrelated shifts. Units gaining or losing tuning have no change of preferred direction and are left
+    out. changes = transition_changes(...)."""
+    keys = list(changes[TRANSITION_KEY].drop_duplicates().itertuples(index=False, name=None))
+    row = {k: i for i, k in enumerate(keys)}
+    shift = changes.attrs.get("max_shift_deg", MAX_SHIFT_DEG)
+    fig, axes = plt.subplots(1, len(lights), figsize=(1.8 + 3.6 * len(lights), 1.6 + 0.24 * len(keys)), sharey=True,
+                             squeeze=False)
+    rng = np.random.default_rng(0)
+    for ax, light in zip(axes[0], lights):
+        g = changes[(changes["light"] == light) & changes["outcome"].isin(["kept", "shifted"])]
+        y = np.array([row[k] for k in g[TRANSITION_KEY].itertuples(index=False, name=None)], dtype=float)
+        ax.axvspan(-shift, shift, color=FG, alpha=0.12, lw=0)
+        for i in range(1, len(keys)):
+            if keys[i][0] != keys[i - 1][0]:
+                ax.axhline(i - 0.5, color=FG, alpha=0.35, lw=0.8)   # next experiment
+        for o in ("kept", "shifted"):
+            m = (g["outcome"] == o).to_numpy()
+            ax.scatter(g["delta_deg"].to_numpy()[m], y[m] + rng.uniform(-0.2, 0.2, m.sum()), s=16, lw=0,
+                       color=OUTCOME_COLOURS[o], label=f"{o} (≤ {shift:g}°)" if o == "kept" else f"{o} (> {shift:g}°)")
+        for k, d in g.groupby(TRANSITION_KEY, sort=False)["delta_deg"]:
+            text = f"{len(d)}"
+            if len(d) >= min_units:
+                z = np.exp(1j * np.deg2rad(d.to_numpy())).mean()
+                ax.plot(np.rad2deg(np.angle(z)), row[k], marker="|", ms=13, mew=2, color=FG)
+                text += f"  R {abs(z):.2f}"
+            ax.annotate(text, xy=(1.03, row[k]), xycoords=("axes fraction", "data"), va="center", fontsize=7,
+                        color=FG, annotation_clip=False)
+        ax.set_xlim(-180, 180)
+        ax.set_xticks([-180, -90, 0, 90, 180])
+        ax.set_xlabel("Δ preferred direction, B − A (°)")
+        ax.set_title({"all": "all time"}.get(light, light))
+    ax = axes[0, 0]
+    ax.set_yticks(range(len(keys)), [_transition_name(k, short=True) for k in keys], fontsize=7)
+    ax.set_ylim(len(keys) - 0.5, -0.5)
+    handles, labels = ax.get_legend_handles_labels()
+    handles.append(plt.Line2D([], [], color=FG, marker="|", ms=10, mew=2, ls=""))
+    labels.append(f"circular mean (≥ {min_units} units); right: units, R")
+    fig.legend(handles, labels, loc="upper center", ncol=3, frameon=False, fontsize=8)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.45 / fig.get_figheight()))
+    return fig
+
+
+def plot_transition_units(changes, units, sigma=SMOOTH_SIGMA, ncol=6):
+    """Polar tuning curves (Hz, smoothed for display) in A and B of the units in `changes` (rows of
+    transition_changes for one transition and light condition, e.g. its shifted units), sorted by the change of
+    preferred direction; dashed = preferred direction where the unit is an HD cell. 0 deg = arena +x, CCW.
+    units = transition_tuning(...)[0], which holds the tuning curves."""
+    if "tuning_curve" not in units:
+        raise ValueError("no tuning curves in `units`: re-run transition_tuning (it recomputes the periods cached "
+                         "before tuning curves were stored)")
+    keys = changes[TRANSITION_KEY + ["light"]].drop_duplicates()
+    if len(keys) != 1:
+        raise ValueError(f"changes span {len(keys)} transition x light combinations: pass one, e.g. "
+                         "for _, g in changes.groupby(hd.TRANSITION_KEY + ['light']): ...")
+    key, light = tuple(keys.iloc[0][TRANSITION_KEY]), keys.iloc[0]["light"]
+    experiment, lm_a, inst_a, lm_b, inst_b = key
+    curves = units.set_index(["experiment", "landmark", "instance", "light", "uid"])["tuning_curve"]
+    edges = np.linspace(0, 2 * np.pi, BINS + 1)
+    angles = (edges[:-1] + edges[1:]) / 2
+    rows = changes.sort_values(["delta_deg", "uid"])
+    ncol = min(ncol, len(rows))
+    nrow = int(np.ceil(len(rows) / ncol))
+    height = 2.9 * nrow + 0.9
+    fig, axes = plt.subplots(nrow, ncol, subplot_kw={"projection": "polar"}, figsize=(max(2.6 * ncol, 7), height),
+                             squeeze=False)
+    for ax, u in zip(axes.ravel(), rows.itertuples()):
+        for side, lm, inst, colour in (("from", lm_a, inst_a, AB_COLOURS[0]), ("to", lm_b, inst_b, AB_COLOURS[1])):
+            c = curves.get((experiment, lm, inst, light, u.uid))
+            if not isinstance(c, np.ndarray):
+                continue
+            c = _smooth(c, sigma)
+            ax.plot(np.r_[angles, angles[0]], np.r_[c, c[0]], color=colour, lw=1.5)
+            if getattr(u, f"hd_{side}"):
+                p = np.deg2rad(getattr(u, f"preferred_deg_{side}"))
+                ax.plot([p, p], [0, c.max()], color=colour, lw=1, ls="--")
+        title = f"{u.electrode_group} · unit {u.global_unit}"
+        if not np.isnan(u.delta_deg):
+            title += f"\nΔ {u.delta_deg:+.0f}°"
+        ax.set_title(title, fontsize=8)
+        ax.set_xticks(np.deg2rad([0, 90, 180, 270]))
+        ax.set_xticklabels(["0", "90", "180", "270"], fontsize=7)
+        ax.yaxis.set_major_locator(plt.MaxNLocator(3))   # Hz rings
+        ax.set_rlabel_position(67.5)
+        ax.tick_params(axis="y", labelsize=6)
+    for ax in axes.ravel()[len(rows):]:
+        ax.set_visible(False)
+    counts = ", ".join(f"{n} {o}" for o, n in rows["outcome"].value_counts().items())
+    fig.suptitle(f"{_transition_name(key)} · {({'all': 'all time'}).get(light, light)} · {counts}", fontsize=10,
+                 y=1 - 0.1 / height, va="top")
+    handles = [plt.Line2D([], [], color=c, lw=1.5) for c in AB_COLOURS]
+    fig.legend(handles, [f"A: {_period_name(lm_a, inst_a)}", f"B: {_period_name(lm_b, inst_b)}"], loc="upper center",
+               bbox_to_anchor=(0.5, 1 - 0.4 / height), ncol=2, frameon=False, fontsize=8)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.8 / height))
     return fig
