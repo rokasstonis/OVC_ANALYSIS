@@ -3,6 +3,10 @@ zharklys.py
 arena_registration_idx_*.json
 __pycache__/
 
+# analysis caches (tuning_functions/hd_cells.CACHE_DIR) and SLURM logs (scripts/hpc/)
+results/
+slurm_output/
+
 # DataJoint credentials (see datajoint.json)
 .secrets/
 .env

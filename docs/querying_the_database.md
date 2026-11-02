@@ -92,6 +92,7 @@ df = q.to_pandas()                                         # fetch: to_pandas / 
 |---|---|
 | `connect()` | the schema namespace above |
 | `spikes_between(db, exp, start, end, labels=None)` | `{(shank, global_unit): datetime64 spike times}` in `[start, end)`; fetches only overlapping ephys chunks |
+| `spikes_in_windows(db, exp, windows, labels=None, by_insertion=False)` | the same for several `[(start, end), ...]` windows in one query; with `labels`, only those units' spike blobs are read |
 | `align(spikes, t0)` | the same with times in seconds relative to `t0` |
 | `unit_labels(db, exp)` | matched units per block with `bombcell_label` (stored) and `effective_label` |
 | `sound_events(db, exp)` | DataFrame of stimuli with `light_condition` at onset |

@@ -1,0 +1,668 @@
+"""Head-direction tuning of matched units over chosen landmark configurations, with pynapple. Used by
+notebooks/HD_cells.ipynb.
+
+    from tuning_functions import hd_cells as hd
+    sess = hd.load_session("ProjectAeonOVC-2026-09-14_001", periods=[("none", 0), ("Shelter 1", None)])
+    res = hd.hd_tuning(sess, periods=[("Shelter 1", None)])
+    res.summary, res.units[res.units["hd_cell"]]
+    hd.plot_tuning_curves(res)
+    hd.compare({"empty": hd.hd_tuning(sess, periods=("none", 0)), "Shelter 1": res})
+
+periods  (lm_pos, instance) as exploration_patterns.plot_centroid: ("Shelter 1", 0) = the first presence period of
+         Shelter 1, ("none", 0) = before the first landmark; instance None = every instance of that landmark; a list
+         pools several; "all" = the whole experiment. exploration_patterns.landmark_periods(exp) lists them.
+Loading  load_session fetches head direction and spikes once for the periods you will analyse; hd_tuning then works
+         on any of them without going back to the database. Spike times are external blobs (one file per unit and
+         ephys chunk), so only the ephys chunks overlapping the periods and only the units with the chosen bombcell
+         labels are read (utils.dj_queries.spikes_in_windows). Whole multi-day sessions ("all") take a while.
+Units    UnitMatching global units, one ID across blocks. uid = insertion_number * 100000 + global_unit (TsGroup keys
+         must be int); the units table keeps subject, insertion_number, electrode_group (shank), global_unit, label
+         and the per-block sorter unit ids (block_units: [(block_start, unit), ...]).
+Tracking A unit's spikes exist only during its blocks (with the chosen labels) and recorded ephys chunks: its
+         coverage = union of those blocks ∩ EphysChunks of its insertion. Per period selection, each unit gets
+         tracked_s / tracked_fraction of the epoch and tracked_throughout (>= THROUGHOUT of it). Its tuning is computed
+         over epoch ∩ valid head direction ∩ its coverage only, so untracked time doesn't lower its rates.
+Test     Tuning curves nap.compute_tuning_curves (BINS bins over 0..2pi) and nap.compute_mutual_information (Skaggs,
+         bits/spike). Null: the unit's spike train circularly shifted along its own analysed frames (valid
+         head-direction frames joined end to end) by a random MIN_SHIFT_S .. T - MIN_SHIFT_S, N_SHUFFLES times, which
+         keeps its firing statistics and the behaviour but breaks their alignment; the same occupancy and pynapple MI
+         formula give the null MI. p_mi = (1 + #null >= observed) / (1 + N_SHUFFLES).
+         hd_cell = p_mi < ALPHA, among units with >= MIN_TIME_S analysed and >= MIN_SPIKES spikes in it.
+         Also reported: mean vector length (Rayleigh R of the tuning curve) with its p from the same shuffles,
+         preferred direction (mean vector angle), peak rate (smoothed) and stability_r (Pearson r of the smoothed
+         curves of the first and second half of the analysed frames). Add criteria on these if you want stricter
+         HD cells (e.g. p_mvl < ALPHA and stability_r > 0.5).
+Head direction: Kinematics head_direction (ear axis; deg, 0 = arena +x, counter-clockwise), frames with
+head_direction_confidence >= MIN_HD_CONFIDENCE; same frame as the arena plots.
+
+Transitions  landmark_transitions: consecutive landmark configurations A -> B (numbered shelters / objects,
+         TRANSITION_LANDMARKS) at most MAX_GAP_MIN apart. Each configuration is analysed only while its landmark is
+         the only one present (landmarks sometimes overlap), and the gap is measured between those times, so A ->
+         (A and B for > MAX_GAP_MIN) -> B is not a transition. transition_tuning runs hd_tuning on every period
+         taking part, for each of LIGHTS, caching each period's results on disk (CACHE_DIR); transition_changes
+         classifies each unit tested in both A and B and an HD cell in at least one: kept (HD in both, preferred
+         direction within MAX_SHIFT_DEG), shifted (HD in both, further), gained (untuned -> HD), lost (HD -> untuned);
+         plot_transition_changes pools them within (shelter -> shelter, object -> object) and across categories.
+"""
+
+import hashlib
+import re
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import pynapple as nap
+import xarray as xr
+from scipy.ndimage import gaussian_filter1d
+
+from behavioural_functions.escape_stats import FG
+from behavioural_functions.exploration_patterns import _db, landmark_periods
+from utils.dj_queries import (experiment_end, kinematics_between, merge_windows, spikes_in_windows, to_seconds,
+                              unit_labels)
+
+LABELS = ["good"]          # bombcell effective labels of the units kept (None = every matched unit)
+MIN_HD_CONFIDENCE = 0.5    # drop frames with an unreliable ear axis
+BINS = 60                  # 6 deg head-direction bins
+MIN_TIME_S = 300.0         # min analysed time (valid head direction while tracked) for a unit to be tested
+MIN_SPIKES = 100           # min spikes in that time
+N_SHUFFLES = 200          # circular shifts per unit
+MIN_SHIFT_S = 20.0         # shifts at least this long (and at most T - this), so the null breaks the HD alignment
+ALPHA = 0.01               # hd_cell: p_mi below this (observed MI above the 99th percentile of its shuffles)
+THROUGHOUT = 0.99          # tracked_throughout: tracked for at least this fraction of the epoch
+SMOOTH_SIGMA = 2           # bins, circular smoothing for plots, peak rate and stability only
+UID_FACTOR = 100000        # uid = insertion_number * UID_FACTOR + global_unit
+ID_COLUMNS = ["subject", "insertion_number", "electrode_group", "global_unit", "label", "n_blocks", "block_units"]
+RESULT_COLUMNS = ["tracked_s", "tracked_fraction", "analysed_s", "n_spikes", "tested", "excluded", "mean_rate_hz",
+                  "mi_bits_per_spike", "mi_bits_per_s", "mi_null_q", "p_mi", "mvl", "p_mvl", "preferred_deg",
+                  "peak_rate_hz", "stability_r"]
+
+# transitions between landmark configurations
+TRANSITION_LANDMARKS = r"(shelter|object) [123]"   # configurations compared (lower case); sleep, trace, ... break the chain
+MAX_GAP_MIN = 15.0         # A -> B only if B is alone at most this long after A was (empty arena or both present between)
+MAX_SHIFT_DEG = 2 * 360 / BINS   # "kept" its preferred direction: within 2 bins (12 deg)
+LIGHTS = ("all", "light", "dark")  # tuning over all time, and over light / dark time only (LightPeriod)
+CACHE_DIR = Path(__file__).resolve().parents[1] / "results" / "hd_transitions"
+POOLS = ["within", "across"]
+TYPES = ["shelter → shelter", "object → object", "shelter → object", "object → shelter"]
+OUTCOMES = ["kept", "shifted", "gained", "lost"]
+OUTCOME_COLOURS = {"kept": "#848383", "shifted": "#d95926", "gained": "#199e70", "lost": "#005ec9"}  # CVD-checked on black
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# periods and intervals
+
+def select_periods(experiment, periods="all", db=None):
+    """DataFrame landmark, instance, start, end, duration_h of the selected presence periods (see module doc)."""
+    db = _db(db)
+    end = experiment_end(db, experiment)
+    if isinstance(periods, str):
+        if periods != "all":
+            raise ValueError('periods should be "all", (lm_pos, instance) or a list of them')
+        start = pd.Timestamp(min((db.acquisition.Chunk & {"experiment_name": experiment}).to_arrays("chunk_start")))
+        return pd.DataFrame([{"landmark": "all", "instance": 0, "start": start, "end": end,
+                              "duration_h": (end - start).total_seconds() / 3600}])
+    if isinstance(periods, tuple):
+        periods = [periods]
+    table = landmark_periods(experiment, db)
+    out = []
+    for lm_pos, instance in periods:
+        rows = table[table["landmark"].str.lower() == lm_pos.strip().lower()]
+        if instance is not None:
+            rows = rows[rows["instance"].isin(np.atleast_1d(instance))]
+        if rows.empty:
+            raise ValueError(f"No {lm_pos!r} instance {instance} in {experiment}; landmark_periods(exp) lists them")
+        out.append(rows)
+    out = pd.concat(out).drop_duplicates(["landmark", "instance"]).sort_values("start").reset_index(drop=True)
+    out["end"] = out["end"].fillna(end)
+    out["duration_h"] = (out["end"] - out["start"]).dt.total_seconds() / 3600
+    return out[["landmark", "instance", "start", "end", "duration_h"]]
+
+
+def _describe(periods):
+    return ", ".join(f"{p.landmark} #{p.instance}" for p in periods.itertuples())
+
+
+def _empty():
+    return nap.IntervalSet(start=[], end=[])
+
+
+def _intervals(starts, ends):
+    """IntervalSet (seconds) from start / end arrays, merged where they overlap."""
+    s, e = np.asarray(starts, dtype=float), np.asarray(ends, dtype=float)
+    if not len(s):
+        return _empty()
+    order = np.argsort(s)
+    merged = [[s[order[0]], e[order[0]]]]
+    for a, b in zip(s[order[1:]], e[order[1:]]):
+        if a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    merged = np.array(merged)
+    return nap.IntervalSet(start=merged[:, 0], end=merged[:, 1])
+
+
+def _frame_intervals(t, mask, dt):
+    """IntervalSet of runs of consecutive frames where mask is True, each frame +- dt/2, so an interval holds exactly
+    its frames and lasts n_frames * dt (rates and occupancy then agree); a time gap > 1.5 dt also ends a run."""
+    idx = np.flatnonzero(mask)
+    if not len(idx):
+        return _empty()
+    breaks = np.flatnonzero((np.diff(idx) > 1) | (np.diff(t[idx]) > 1.5 * dt))
+    first, last = idx[np.r_[0, breaks + 1]], idx[np.r_[breaks, len(idx) - 1]]
+    return nap.IntervalSet(start=t[first] - dt / 2, end=t[last] + dt / 2)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# loading
+
+def load_session(experiment, periods="all", labels=LABELS, db=None, verbose=True):
+    """Head direction, spikes, unit IDs and coverage for the selected periods (load every period you will analyse).
+
+    Returns a namespace: experiment, ref (time 0 of the pynapple seconds), periods, loaded_ep, frames (t, hd rad,
+    speed, valid), dt, fs, hd (Tsd of valid frames, rad 0..2pi), spikes (TsGroup keyed by uid), units (indexed by
+    uid), unit_blocks (one row per unit and block), coverage {uid: IntervalSet}, ephys_ep, labels."""
+    db = _db(db)
+    exp = {"experiment_name": experiment}
+    table = select_periods(experiment, periods, db)
+    ref = pd.Timestamp(min((db.acquisition.Chunk & exp).to_arrays("chunk_start")))
+    starts, ends = merge_windows(zip(table["start"], table["end"]))
+    loaded_ep = nap.IntervalSet(start=to_seconds(starts, ref), end=to_seconds(ends, ref))
+
+    parts = []
+    for a, b in zip(starts, ends):
+        k = kinematics_between(db, experiment, a, b)
+        if k is not None:
+            parts.append(pd.DataFrame({"t": to_seconds(k["time"].values, ref), "hd": k["head_direction"].values,
+                                       "conf": k["head_direction_confidence"].values, "speed": k["speed"].values}))
+    if not parts:
+        raise ValueError(f"No Kinematics for {experiment} in {_describe(table)}")
+    frames = pd.concat(parts).drop_duplicates("t").sort_values("t").reset_index(drop=True)
+    frames["valid"] = frames["hd"].notna() & (frames["conf"] >= MIN_HD_CONFIDENCE)
+    frames["hd"] = np.deg2rad(frames["hd"]) % (2 * np.pi)
+    dt = float(np.median(np.diff(frames["t"])))
+    ok = frames[frames["valid"]]
+    hd = nap.Tsd(t=ok["t"].values, d=ok["hd"].values, time_support=loaded_ep)
+
+    if labels:
+        blocks = unit_labels(db, experiment)
+        blocks = blocks[blocks["effective_label"].isin(labels)].copy()
+    else:
+        blocks = pd.DataFrame((db.spike_sorting.UnitMatching.Unit & exp).proj("global_unit").to_dicts())
+        blocks["effective_label"] = None
+    blocks["uid"] = blocks["insertion_number"].astype(int) * UID_FACTOR + blocks["global_unit"].astype(int)
+
+    chunks = pd.DataFrame((db.ephys.EphysChunk & exp).proj("chunk_end").to_dicts())
+    ephys = {ins: _intervals(to_seconds(g["chunk_start"], ref), to_seconds(g["chunk_end"], ref))
+             for ins, g in chunks.groupby("insertion_number")}
+    ephys_ep = _intervals(to_seconds(chunks["chunk_start"], ref), to_seconds(chunks["chunk_end"], ref)).intersect(loaded_ep)
+    coverage = {}
+    for uid, g in blocks.groupby("uid"):
+        cov = _intervals(to_seconds(g["block_start"], ref), to_seconds(g["block_end"], ref))
+        cov = cov.intersect(ephys.get(g["insertion_number"].iloc[0], _empty())).intersect(loaded_ep)
+        if cov.tot_length() > 0:
+            coverage[uid] = cov
+
+    blocks = blocks.sort_values(["uid", "block_start"])
+    units = blocks.groupby("uid").agg(subject=("subject", "first"), insertion_number=("insertion_number", "first"),
+                                      electrode_group=("electrode_group", "first"),
+                                      global_unit=("global_unit", "first"),
+                                      label=("effective_label", lambda s: "/".join(sorted(set(s.dropna())))),
+                                      n_blocks=("block_start", "nunique"))
+    units["block_units"] = blocks.groupby("uid").apply(lambda g: list(zip(g["block_start"], g["unit"])))
+    units = units.loc[sorted(coverage)]
+    units["covered_s"] = [coverage[u].tot_length() for u in units.index]
+
+    times = spikes_in_windows(db, experiment, list(zip(starts, ends)), labels, by_insertion=True)
+    empty = np.array([], dtype="datetime64[ns]")
+    spikes = nap.TsGroup({int(uid): nap.Ts(t=to_seconds(times.get((int(u.insertion_number), u.electrode_group,
+                                                                    int(u.global_unit)), empty), ref))
+                          for uid, u in units.iterrows()}, time_support=loaded_ep)
+    spikes.set_info(electrode_group=units["electrode_group"], global_unit=units["global_unit"])  # aligned by uid
+
+    sess = SimpleNamespace(db=db, experiment=experiment, ref=ref, periods=table, loaded_ep=loaded_ep, frames=frames,
+                           dt=dt, fs=1 / dt, hd=hd, spikes=spikes, units=units, unit_blocks=blocks,
+                           coverage=coverage, ephys_ep=ephys_ep, labels=labels)
+    if verbose:
+        print(f"{experiment}: {_describe(table)}\n  {loaded_ep.tot_length() / 3600:.2f} h loaded, "
+              f"{ephys_ep.tot_length() / 3600:.2f} h with ephys, {len(ok) * dt / 3600:.2f} h valid head direction; "
+              f"{len(units)} units ({'/'.join(labels) if labels else 'all labels'}) tracked at some point, "
+              f"{sum(len(spikes[u]) for u in spikes.keys())} spikes")
+    return sess
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# tuning and the shuffle test
+
+def _bin_index(values, edges):
+    """Bin of each value as np.histogramdd assigns it (last bin closed)."""
+    return np.clip(np.searchsorted(edges, values, side="right") - 1, 0, len(edges) - 2)
+
+
+def _closest_frame(t_frames, t_spikes):
+    """Index of the closest frame to each spike (pynapple value_from mode='closest')."""
+    i = np.clip(np.searchsorted(t_frames, t_spikes), 1, len(t_frames) - 1)
+    return i - ((t_spikes - t_frames[i - 1]) <= (t_frames[i] - t_spikes))
+
+
+def _rates(counts, occupancy, fs):
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return counts / occupancy * fs
+
+
+def _smooth(curve, sigma=SMOOTH_SIGMA):
+    return gaussian_filter1d(np.nan_to_num(curve), sigma, mode="wrap", axis=-1)
+
+
+def _mean_vector(curves, centres):
+    """(Rayleigh vector length, angle in deg 0..360) of tuning curve(s), unvisited bins ignored."""
+    r = np.nan_to_num(curves)
+    z = (r * np.exp(1j * centres)).sum(axis=-1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.abs(z) / r.sum(axis=-1), np.degrees(np.angle(z)) % 360
+
+
+def _mutual_information(curves, occupancy, centres, rate):
+    """bits/spike of each row of `curves` (same occupancy and rate), with pynapple's formula."""
+    tc = xr.DataArray(curves, coords={"unit": np.arange(len(curves)), "head_direction": centres},
+                      attrs={"occupancy": occupancy})
+    return nap.compute_mutual_information(tc, rates=np.full(len(curves), rate))["bits/spike"].values
+
+
+def _shuffle_null(spike_frames, frame_bins, occupancy, centres, fs, rate, n_shuffles, min_shift, rng):
+    """(MI bits/spike, mean vector length) of n_shuffles circular shifts of the spike train along the frames."""
+    n_frames, n_bins = len(frame_bins), len(occupancy)
+    shifts = rng.integers(min_shift, n_frames - min_shift, n_shuffles)
+    batch = max(1, int(2e7 // max(len(spike_frames), 1)))  # bounds memory: batch x n_spikes indices
+    mi, mvl = [], []
+    for i in range(0, n_shuffles, batch):
+        sh = shifts[i:i + batch]
+        b = frame_bins[(spike_frames[None, :] + sh[:, None]) % n_frames]
+        rows = np.repeat(np.arange(len(sh)), len(spike_frames))
+        counts = np.bincount(rows * n_bins + b.ravel(), minlength=len(sh) * n_bins).reshape(len(sh), n_bins)
+        curves = _rates(counts, occupancy, fs)
+        mi.append(_mutual_information(curves, occupancy, centres, rate))
+        mvl.append(_mean_vector(curves, centres)[0])
+    return np.concatenate(mi), np.concatenate(mvl)
+
+
+def _window_intervals(windows, ref):
+    """IntervalSet (seconds from ref) of [(start, end), ...] datetimes."""
+    windows = list(windows)
+    if not windows:
+        return _empty()
+    starts, ends = zip(*windows)
+    return _intervals(to_seconds(starts, ref), to_seconds(ends, ref))
+
+
+def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_shuffles=N_SHUFFLES, alpha=ALPHA,
+              min_time_s=MIN_TIME_S, min_spikes=MIN_SPIKES, restrict=None, seed=0, verbose=True):
+    """Head-direction tuning and significance of every loaded unit over the selected periods (default: all loaded).
+
+    light "light" / "dark" keeps only that light condition (LightPeriod); min_speed (cm/s) drops slower frames;
+    restrict [(start, end), ...] (datetimes) keeps only that time of the periods.
+    Returns a namespace: summary (Series: hours of the epoch, with ephys, analysed; unit counts), units (one row
+    per unit with IDs, tracked_s, tracked_fraction, tracked_throughout, analysed_s, n_spikes, tested, excluded,
+    mean_rate_hz, mi_bits_per_spike, mi_bits_per_s, mi_null_q, p_mi, mvl, p_mvl, preferred_deg, peak_rate_hz,
+    stability_r, hd_cell), tuning_curves (xarray unit x head_direction, Hz, tested units), null_mi {uid: array},
+    epoch, analysis_ep, periods."""
+    s = session
+    table = s.periods if periods is None else select_periods(s.experiment, periods, s.db)
+    epoch = _intervals(to_seconds(table["start"], s.ref), to_seconds(table["end"], s.ref))
+    missing = epoch.set_diff(s.loaded_ep).tot_length()
+    if missing > 1:
+        raise ValueError(f"{missing / 3600:.2f} h of {_describe(table)} not loaded: add them to load_session(periods=)")
+    if restrict is not None:
+        epoch = epoch.intersect(_window_intervals(restrict, s.ref))
+    if light is not None:
+        lp = pd.DataFrame((s.db.behav.LightPeriod.Period & {"experiment_name": s.experiment, "condition": light})
+                          .to_dicts())
+        epoch = epoch.intersect(_intervals(to_seconds(lp["period_start"], s.ref), to_seconds(lp["period_end"], s.ref))
+                                if len(lp) else _empty())
+    mask = s.frames["valid"].values.copy()
+    if min_speed is not None:
+        mask &= s.frames["speed"].values >= min_speed
+    analysis_ep = epoch.intersect(_frame_intervals(s.frames["t"].values, mask, s.dt))
+    edges = np.linspace(0, 2 * np.pi, bins + 1)
+    centres = (edges[:-1] + edges[1:]) / 2
+    epoch_s = epoch.tot_length()
+
+    rows, groups = {}, {}
+    for uid in s.spikes.keys():
+        cov = s.coverage[uid]
+        tracked_s = epoch.intersect(cov).tot_length() if epoch_s else 0.0
+        ep_u = analysis_ep.intersect(cov)
+        analysed_s = ep_u.tot_length()
+        n_spikes = len(s.spikes[uid].restrict(ep_u)) if analysed_s > 0 else 0
+        if tracked_s == 0:
+            excluded = "not tracked"
+        elif analysed_s < min_time_s:
+            excluded = f"< {min_time_s:g} s analysed"
+        elif n_spikes < min_spikes:
+            excluded = f"< {min_spikes} spikes"
+        else:
+            excluded = ""
+            groups.setdefault(ep_u.values.round(6).tobytes(), (ep_u, []))[1].append(uid)  # units sharing an epoch
+        rows[uid] = {"uid": uid, "tracked_s": tracked_s, "tracked_fraction": tracked_s / epoch_s if epoch_s else 0.0,
+                     "analysed_s": analysed_s, "n_spikes": n_spikes, "tested": not excluded, "excluded": excluded}
+
+    rng = np.random.default_rng(seed)
+    min_shift = int(round(MIN_SHIFT_S * s.fs))
+    curves, null_mi = [], {}
+    for ep_u, uids in groups.values():
+        tc = nap.compute_tuning_curves(s.spikes[uids], s.hd, bins=edges, epochs=ep_u, fs=s.fs,
+                                       feature_names=["head_direction"])
+        mi = nap.compute_mutual_information(tc)
+        rates = pd.Series(np.asarray(tc.attrs["rates"], dtype=float), index=tc["unit"].values)  # spikes / epoch length
+        frames = s.hd.restrict(ep_u)
+        t_f, b_f = frames.index.values, _bin_index(frames.values, edges)
+        occupancy = np.bincount(b_f, minlength=bins).astype(float)
+        half = len(b_f) // 2
+        for uid in uids:
+            idx = _closest_frame(t_f, s.spikes[uid].restrict(ep_u).index.values)
+            rate = float(rates[uid])
+            observed = tc.sel(unit=uid).values
+            null, null_mvl = _shuffle_null(idx, b_f, occupancy, centres, s.fs, rate, n_shuffles, min_shift, rng)
+            mi_obs = float(mi.loc[uid, "bits/spike"])
+            mvl, preferred = _mean_vector(observed, centres)
+            first = _rates(np.bincount(b_f[idx[idx < half]], minlength=bins), np.bincount(b_f[:half], minlength=bins), s.fs)
+            second = _rates(np.bincount(b_f[idx[idx >= half]], minlength=bins), np.bincount(b_f[half:], minlength=bins),
+                            s.fs)
+            rows[uid].update({
+                "mean_rate_hz": rate, "mi_bits_per_spike": mi_obs, "mi_bits_per_s": float(mi.loc[uid, "bits/sec"]),
+                "mi_null_q": float(np.quantile(null, 1 - alpha)),
+                "p_mi": (1 + np.sum(null >= mi_obs)) / (1 + n_shuffles),
+                "mvl": float(mvl), "p_mvl": (1 + np.sum(null_mvl >= mvl)) / (1 + n_shuffles),
+                "preferred_deg": float(preferred), "peak_rate_hz": float(_smooth(observed).max()),
+                "stability_r": float(np.corrcoef(_smooth(first), _smooth(second))[0, 1]),
+            })
+            null_mi[uid] = null
+        curves.append(xr.DataArray(tc.values, coords=tc.coords, dims=tc.dims))  # occupancy attrs differ per group
+
+    units = pd.DataFrame(list(rows.values())).set_index("uid").reindex(columns=RESULT_COLUMNS)  # all, if none tested
+    units = s.units[ID_COLUMNS].join(units).reset_index()
+    units["tracked_throughout"] = units["tracked_fraction"] >= THROUGHOUT
+    units["hd_cell"] = units["tested"] & (units["p_mi"] < alpha)
+    summary = pd.Series({
+        "experiment": s.experiment, "periods": _describe(table), "light": light or "all", "min_speed": min_speed,
+        "epoch_h": epoch_s / 3600, "ephys_h": epoch.intersect(s.ephys_ep).tot_length() / 3600,
+        "analysed_h": analysis_ep.tot_length() / 3600, "units": len(units),
+        "tracked_any": int((units["tracked_s"] > 0).sum()), "tracked_throughout": int(units["tracked_throughout"].sum()),
+        "tested": int(units["tested"].sum()), "hd_cells": int(units["hd_cell"].sum()),
+    })
+    if verbose:
+        print(f"{summary['periods']} ({summary['light']}): {summary['epoch_h']:.2f} h, ephys {summary['ephys_h']:.2f} h, "
+              f"valid HD {summary['analysed_h']:.2f} h | {summary['units']} units: {summary['tracked_any']} tracked at "
+              f"some point, {summary['tracked_throughout']} throughout (>= {THROUGHOUT:.0%}), {summary['tested']} "
+              f"tested, {summary['hd_cells']} HD cells (p_mi < {alpha})")
+    tuning_curves = xr.concat(curves, dim="unit") if curves else None
+    return SimpleNamespace(summary=summary, units=units, tuning_curves=tuning_curves, null_mi=null_mi, epoch=epoch,
+                           analysis_ep=analysis_ep, periods=table, centres=centres)
+
+
+def compare(results, metrics=("tracked_fraction", "tested", "hd_cell", "mi_bits_per_spike", "p_mi", "preferred_deg")):
+    """One row per unit (uid) across conditions {label: hd_tuning result}: IDs, then each metric per condition, and
+    tested_in_all / hd_in_any / hd_in_all. Units missing from a condition (not loaded there) are NaN."""
+    ids = pd.concat([r.units.set_index("uid")[ID_COLUMNS] for r in results.values()])
+    ids = ids[~ids.index.duplicated()]
+    per = pd.concat({label: r.units.set_index("uid")[list(metrics)] for label, r in results.items()}, axis=1)
+    per.columns = [f"{m} [{label}]" for label, m in per.columns]
+    out = ids.join(per)
+    tested = out[[f"tested [{label}]" for label in results]].fillna(False).astype(bool)
+    hd = out[[f"hd_cell [{label}]" for label in results]].fillna(False).astype(bool)
+    out["tested_in_all"] = tested.all(axis=1)
+    out["hd_in_any"] = hd.any(axis=1)
+    out["hd_in_all"] = hd.all(axis=1)
+    counts = ", ".join(f"{label} {int(hd[f'hd_cell [{label}]'][out['tested_in_all']].sum())}" for label in results)
+    print(f"{int(out['tested_in_all'].sum())} units tested in every condition; HD cells among them: {counts}; "
+          f"HD in all: {int((out['hd_in_all'] & out['tested_in_all']).sum())}")
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# transitions between landmark configurations
+
+def _subtract(start, end, others):
+    """Pieces of [start, end) not covered by any of others [(start, end), ...]."""
+    pieces = [(start, end)]
+    for s, e in others:
+        pieces = [p for a, b in pieces for p in ((a, min(b, s)), (max(a, e), b)) if p[1] > p[0]]
+    return pieces
+
+
+def landmark_sequence(experiment, db=None):
+    """Landmark periods (no "none"), each trimmed to when it was the only landmark present, in time order:
+    experiment, landmark, instance, category (shelter / object), start, end, sole [(start, end), ...], sole_start,
+    sole_end, sole_h. Periods fully overlapped by others are dropped."""
+    db = _db(db)
+    p = landmark_periods(experiment, db)
+    p = p[p["landmark"] != "none"].copy()
+    p["end"] = p["end"].fillna(experiment_end(db, experiment))
+    spans = list(zip(p["start"], p["end"]))
+    p["sole"] = [_subtract(s, e, spans[:i] + spans[i + 1:]) for i, (s, e) in enumerate(spans)]
+    p = p[p["sole"].map(len) > 0].copy()
+    p["sole_start"] = [w[0][0] for w in p["sole"]]
+    p["sole_end"] = [w[-1][1] for w in p["sole"]]
+    p["sole_h"] = [sum((b - a).total_seconds() for a, b in w) / 3600 for w in p["sole"]]
+    p["category"] = p["landmark"].str.split().str[0].str.lower()
+    p.insert(0, "experiment", experiment)
+    cols = ["experiment", "landmark", "instance", "category", "start", "end", "sole", "sole_start", "sole_end", "sole_h"]
+    return p.sort_values("sole_start").reset_index(drop=True)[cols]
+
+
+def landmark_transitions(experiments, max_gap_min=MAX_GAP_MIN, landmarks=TRANSITION_LANDMARKS, db=None):
+    """Consecutive configurations A -> B of each experiment, both matching `landmarks` (regex on the lower-case
+    name) and B alone at most max_gap_min after A was (landmark_sequence). Columns experiment, from_landmark,
+    from_instance, to_landmark, to_instance, from_h, to_h (hours alone), gap_min, type ("shelter → object", ...),
+    pool ("within" / "across" category)."""
+    rows = []
+    for exp in [experiments] if isinstance(experiments, str) else experiments:
+        seq = landmark_sequence(exp, db)
+        for a, b in zip(seq.iloc[:-1].itertuples(), seq.iloc[1:].itertuples()):
+            gap = (b.sole_start - a.sole_end).total_seconds() / 60
+            if (re.fullmatch(landmarks, a.landmark.lower()) and re.fullmatch(landmarks, b.landmark.lower())
+                    and 0 <= gap <= max_gap_min):
+                rows.append({"experiment": exp, "from_landmark": a.landmark, "from_instance": int(a.instance),
+                             "to_landmark": b.landmark, "to_instance": int(b.instance), "from_h": a.sole_h,
+                             "to_h": b.sole_h, "gap_min": gap, "type": f"{a.category} → {b.category}",
+                             "pool": "within" if a.category == b.category else "across"})
+    return pd.DataFrame(rows, columns=["experiment", "from_landmark", "from_instance", "to_landmark", "to_instance",
+                                       "from_h", "to_h", "gap_min", "type", "pool"])
+
+
+def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=None, n_shuffles=N_SHUFFLES,
+                      labels=LABELS, cache_dir=CACHE_DIR, db=None, verbose=True):
+    """hd_tuning of every period taking part in `transitions` (default: landmark_transitions(experiments)), over
+    the time its landmark was alone, for each light condition in `lights` ("all", "light", "dark").
+
+    Slow the first time: spikes are fetched period by period. Each period's results are saved to
+    cache_dir/<experiment>__<settings hash>.pkl as soon as they are computed (the hash covers every setting that
+    changes them), so an interrupted run resumes where it stopped and a finished one loads in seconds.
+    Returns (units, summary): one row per unit x period x light (experiment, landmark, instance, light, IDs and the
+    hd_tuning columns; no block_units), and one row per period x light (the hd_tuning summary)."""
+    db = _db(db)
+    experiments = [experiments] if isinstance(experiments, str) else list(experiments)
+    if transitions is None:
+        transitions = landmark_transitions(experiments, db=db)
+    # types normalised so 3 and 3.0 (notebook vs scripts/run_hd_transitions.py) share one cache file
+    settings = {"lights": tuple(map(str, lights)), "min_speed": None if min_speed is None else float(min_speed),
+                "n_shuffles": int(n_shuffles), "labels": tuple(map(str, labels or ())), "bins": int(BINS),
+                "min_hd_confidence": float(MIN_HD_CONFIDENCE), "min_time_s": float(MIN_TIME_S),
+                "min_spikes": int(MIN_SPIKES), "min_shift_s": float(MIN_SHIFT_S), "alpha": float(ALPHA)}
+    tag = hashlib.md5(repr(sorted(settings.items())).encode()).hexdigest()[:8]
+    units, summary = [], []
+    for exp in experiments:
+        t = transitions[transitions["experiment"] == exp]
+        needed = set(zip(t["from_landmark"], t["from_instance"])) | set(zip(t["to_landmark"], t["to_instance"]))
+        seq = landmark_sequence(exp, db).set_index(["landmark", "instance"])
+        path = Path(cache_dir) / f"{exp}__{tag}.pkl"
+        cache = pd.read_pickle(path) if path.exists() else {"units": pd.DataFrame(), "summary": pd.DataFrame()}
+        done = set(zip(cache["summary"]["landmark"], cache["summary"]["instance"])) if len(cache["summary"]) else set()
+        todo = sorted(needed - done, key=lambda k: seq.loc[k, "sole_start"])
+        if verbose:
+            hours = sum(seq.loc[k, "sole_h"] for k in todo)
+            print(f"{exp}: {len(needed)} periods, {len(needed) - len(todo)} cached, {len(todo)} to compute "
+                  f"({hours:.1f} h of recording) -> {path}")
+        for lm, inst in todo:
+            t0 = time.time()
+            sess = load_session(exp, periods=(lm, int(inst)), labels=labels, db=db, verbose=verbose)
+            new_units, new_summary = [], []
+            for light in lights:
+                r = hd_tuning(sess, periods=(lm, int(inst)), light=None if light == "all" else light,
+                              min_speed=min_speed, n_shuffles=n_shuffles, restrict=seq.loc[(lm, inst), "sole"],
+                              verbose=verbose)
+                key = {"experiment": exp, "landmark": lm, "instance": int(inst), "light": light}
+                new_units.append(r.units.drop(columns="block_units").assign(**key))
+                new_summary.append({**key, **r.summary.drop(["experiment", "light"]).to_dict()})
+            cache = {"units": pd.concat([d for d in (cache["units"], *new_units) if len(d)], ignore_index=True),
+                     "summary": pd.concat([d for d in (cache["summary"], pd.DataFrame(new_summary)) if len(d)],
+                                          ignore_index=True)}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            pd.to_pickle(cache, path)
+            if verbose:
+                print(f"  {lm} #{inst} done in {(time.time() - t0) / 60:.1f} min, saved")
+            del sess
+        units.append(cache["units"])
+        summary.append(cache["summary"])
+    keep = lambda frames: [d for d in frames if len(d)] or [pd.DataFrame()]
+    return pd.concat(keep(units), ignore_index=True), pd.concat(keep(summary), ignore_index=True)
+
+
+def transition_changes(units, transitions, is_hd=None, max_shift_deg=MAX_SHIFT_DEG):
+    """One row per transition, light condition and unit tested in both configurations and an HD cell in at least
+    one of them. outcome: "kept" (HD in both, preferred directions within max_shift_deg), "shifted" (HD in both,
+    further apart), "gained" (untuned -> HD) or "lost" (HD -> untuned); delta_deg = preferred direction of B - A
+    (-180..180, NaN unless HD in both). is_hd(units) -> boolean Series picks the HD cells (default: the hd_cell
+    column, p_mi < ALPHA); units = transition_tuning(...)[0]."""
+    u = units.copy()
+    u["hd"] = (is_hd(u) if is_hd is not None else u["hd_cell"]).eq(True) & u["tested"].eq(True)
+    cols = ["experiment", "landmark", "instance", "light", "uid", "tested", "hd", "preferred_deg"]
+    a = u[cols + ["electrode_group", "global_unit"]].rename(columns={"landmark": "from_landmark",
+                                                                     "instance": "from_instance"})
+    b = u[cols].rename(columns={"landmark": "to_landmark", "instance": "to_instance"})
+    m = (transitions.merge(a, on=["experiment", "from_landmark", "from_instance"])
+         .merge(b, on=["experiment", "to_landmark", "to_instance", "light", "uid"], suffixes=("_from", "_to")))
+    m = m[m["tested_from"].eq(True) & m["tested_to"].eq(True) & (m["hd_from"] | m["hd_to"])].copy()
+    both = m["hd_from"] & m["hd_to"]
+    m["delta_deg"] = np.where(both, (m["preferred_deg_to"] - m["preferred_deg_from"] + 180) % 360 - 180, np.nan)
+    m["outcome"] = np.select([both & (m["delta_deg"].abs() <= max_shift_deg), both, m["hd_from"]],
+                             ["kept", "shifted", "lost"], "gained")
+    m = m.reset_index(drop=True)
+    m.attrs["max_shift_deg"] = max_shift_deg
+    return m
+
+
+def transition_summary(changes, by="pool"):
+    """Per light condition and `by` ("pool": within / across category, or "type": shelter → shelter, ...): n
+    (unit-transitions), n_units, n_transitions, n_experiments and the fraction of each outcome."""
+    groups = POOLS if by == "pool" else TYPES
+    rows = []
+    for (light, group), g in changes.groupby(["light", by]):
+        counts = g["outcome"].value_counts()
+        rows.append({"light": light, by: group, "n": len(g),
+                     "n_units": len(g[["experiment", "uid"]].drop_duplicates()),
+                     "n_transitions": len(g[["experiment", "from_landmark", "from_instance", "to_landmark",
+                                             "to_instance"]].drop_duplicates()),
+                     "n_experiments": g["experiment"].nunique(), **{o: counts.get(o, 0) / len(g) for o in OUTCOMES}})
+    out = pd.DataFrame(rows, columns=["light", by, "n", "n_units", "n_transitions", "n_experiments", *OUTCOMES])
+    order = {v: i for i, v in enumerate([*LIGHTS, *groups])}
+    return out.sort_values(["light", by], key=lambda c: c.map(order)).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# plots
+
+def plot_tuning_curves(results, units=None, n=20, sigma=SMOOTH_SIGMA, ncol=5):
+    """Polar tuning curves (Hz, smoothed for display) of `units` (uids; default: the HD cells, highest MI first, at
+    most n). results = one hd_tuning result, or {label: result} to overlay conditions. 0 deg = arena +x, CCW."""
+    results = results if isinstance(results, dict) else {None: results}
+    if units is None:
+        table = pd.concat([r.units for r in results.values()])
+        table = table[table["hd_cell"]]
+        units = table.groupby("uid")["mi_bits_per_spike"].max().sort_values(ascending=False).index[:n]
+    units = list(units)
+    if not units:
+        print("No units to plot")
+        return None
+    ids = pd.concat([r.units.set_index("uid") for r in results.values()])
+    ids = ids[~ids.index.duplicated()]
+    nrow = int(np.ceil(len(units) / ncol))
+    fig, axes = plt.subplots(nrow, ncol, subplot_kw={"projection": "polar"}, figsize=(3 * ncol, 3.3 * nrow),
+                             squeeze=False)
+    for ax, uid in zip(axes.ravel(), units):
+        for k, (label, r) in enumerate(results.items()):
+            if r.tuning_curves is None or uid not in r.tuning_curves["unit"].values:
+                continue
+            c = _smooth(r.tuning_curves.sel(unit=uid).values, sigma)
+            a = r.centres
+            ax.plot(np.r_[a, a[0]], np.r_[c, c[0]], color=f"C{k}", lw=1.5, label=label)
+        u = ids.loc[uid]
+        title = f"shank {u['electrode_group']} · unit {u['global_unit']}"
+        if len(results) == 1:
+            title += f"\nMI {u['mi_bits_per_spike']:.2f} b/spk, p {u['p_mi']:.3f}, R {u['mvl']:.2f}"
+        ax.set_title(title, fontsize=8)
+        ax.set_xticks(np.deg2rad([0, 90, 180, 270]))
+        ax.set_xticklabels(["0", "90", "180", "270"], fontsize=7)
+        ax.tick_params(axis="y", labelsize=6)
+    for ax in axes.ravel()[len(units):]:
+        ax.set_visible(False)
+    if len(results) > 1:
+        axes.ravel()[0].legend(fontsize=7, loc="lower left", bbox_to_anchor=(-0.3, -0.35))
+    fig.tight_layout()
+    return fig
+
+
+def plot_null(result, uid, ax=None):
+    """The unit's shuffled MI distribution, its (1 - ALPHA) quantile and the observed MI."""
+    if ax is None:
+        _, ax = plt.subplots(figsize=(4, 3))
+    u = result.units.set_index("uid").loc[uid]
+    ax.hist(result.null_mi[uid], bins=40, color="0.6")
+    ax.axvline(u["mi_null_q"], color="0.3", ls="--", label="null quantile")
+    ax.axvline(u["mi_bits_per_spike"], color="C3", label="observed")
+    ax.set(xlabel="MI (bits/spike)", ylabel="shuffles",
+           title=f"shank {u['electrode_group']} · unit {u['global_unit']}: p {u['p_mi']:.3f}")
+    ax.legend(fontsize=7)
+    return ax
+
+
+def plot_transition_changes(changes, by="pool", lights=LIGHTS):
+    """100% stacked bars, one panel per light condition and one bar per transition group (by="pool": within /
+    across category; "type": shelter → shelter, object → object, shelter → object, object → shelter): the share
+    of HD cells that kept or shifted their preferred direction, or gained or lost tuning (transition_changes).
+    n above each bar = unit-transitions (a unit counts once per transition it takes part in)."""
+    table = transition_summary(changes, by)
+    groups = POOLS if by == "pool" else TYPES
+    shift = changes.attrs.get("max_shift_deg", MAX_SHIFT_DEG)
+    names = {"kept": f"kept preferred direction (≤ {shift:g}°)", "shifted": f"preferred direction shifted (> {shift:g}°)",
+             "gained": "untuned → tuned", "lost": "tuned → untuned"}
+    ticks = {"within": "within\ncategory", "across": "across\ncategories"}
+    fig, axes = plt.subplots(1, len(lights), figsize=(1.0 + 1.0 * len(groups) * len(lights), 4.6), sharey=True,
+                             squeeze=False)
+    x = np.arange(len(groups))
+    for ax, light in zip(axes[0], lights):
+        t = table[table["light"] == light].set_index(by).reindex(groups)
+        bottom = np.zeros(len(groups))
+        for o in OUTCOMES:
+            f = t[o].fillna(0).to_numpy() * 100
+            ax.bar(x, np.clip(f - 0.5, 0, None), bottom=bottom + 0.25, width=0.62, color=OUTCOME_COLOURS[o],
+                   label=names[o])   # 0.5 % gap between segments (the background is transparent)
+            for xi in np.flatnonzero(f >= 8):
+                ax.text(xi, bottom[xi] + f[xi] / 2, f"{f[xi]:.0f}%", ha="center", va="center", fontsize=8,
+                        color="black")   # >= 5:1 on every outcome colour
+            bottom += f
+        for xi, n in enumerate(t["n"].to_numpy()):
+            ax.text(xi, 101.5, "no data" if np.isnan(n) else f"n = {int(n)}", ha="center", va="bottom", fontsize=8,
+                    color=FG)
+        ax.set_xticks(x, [ticks.get(g, g.replace(" → ", "\n→ ")) for g in groups], fontsize=8)
+        ax.set_title({"all": "all time"}.get(light, light))
+        ax.set_ylim(0, 110)
+        ax.set_yticks([0, 25, 50, 75, 100])
+    axes[0, 0].set_ylabel("HD cells (% of unit-transitions)")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=2, frameon=False, fontsize=8)
+    fig.tight_layout(rect=(0, 0, 1, 0.86))
+    return fig
