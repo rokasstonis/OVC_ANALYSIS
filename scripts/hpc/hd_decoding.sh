@@ -34,7 +34,7 @@ EXPERIMENTS=(
     ProjectAeonOVC-2026-09-28_001
 )
 MIN_SPEED=3                                   # as in the notebook and hd_transitions.sh (cache key)
-MIN_MVL=0.1                                   # HD cells as the notebook's is_hd (decoding cache key)
+MIN_MVL=0.15                                  # HD cells as the notebook's is_hd (decoding cache key)
 
 export DJ_HOST=aeondj
 export DJ_PORT=3306
