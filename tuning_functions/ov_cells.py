@@ -228,6 +228,12 @@ def unit_epochs(ovd, identity, uid, min_spikes=MIN_SPIKES):
 # ---------------------------------------------------------------------------------------------------------------
 # the two strategies for one unit
 
+def _place_map(epoch):
+    """Smoothed Cartesian rate map (Hz) of one epoch over the arena square (PLACE_BIN_CM bins)."""
+    return sps.compute_rate_map(epoch.spikes, epoch.ctx.smoothed_x, epoch.ctx.smoothed_y, epoch.ctx.pos_t,
+                                PLACE_BIN_CM, smooth_sd_bins=PLACE_SMOOTH_BINS, spatial_context=epoch.ctx)["rate_map"]
+
+
 def _ov_score(epochs, positions, arena_radius, n_shuffles, rng):
     """Strategy 1 for one unit: OV score, its shuffle threshold / p, the place-map correlation and the maps."""
     ov_contexts = [ovs.prepare_ov_position(epochs[p].ctx, *epochs[p].object_xy, bin_size=DIST_BIN_CM,
@@ -237,9 +243,7 @@ def _ov_score(epochs, positions, arena_radius, n_shuffles, rng):
                                        min_shift_s=MIN_SHIFT_S, percentile=PERCENTILE,
                                        smooth_sd_bins=OV_SMOOTH_BINS, min_occupancy_s=MIN_OCCUPANCY_S, rng=rng)
     null = res.shuffle.shuffled[np.isfinite(res.shuffle.shuffled)]
-    place = [sps.compute_rate_map(epochs[p].spikes, epochs[p].ctx.smoothed_x, epochs[p].ctx.smoothed_y,
-                                  epochs[p].ctx.pos_t, PLACE_BIN_CM, smooth_sd_bins=PLACE_SMOOTH_BINS,
-                                  spatial_context=epochs[p].ctx)["rate_map"] for p in positions]
+    place = [_place_map(epochs[p]) for p in positions]
     place_r = ovs.ov_score_from_maps(place, [epochs[p].ctx.occupancy_map for p in positions], MIN_OCCUPANCY_S)
     return {"ov_score": res.ov_score, "ov_threshold": res.shuffle.threshold,
             "p_ov": (1 + int(np.sum(null >= res.ov_score))) / (1 + len(null)) if len(null) else np.nan,
@@ -369,8 +373,11 @@ def ov_analysis(experiment, identities=IDENTITIES, min_speed=None, labels=hd.LAB
                 row["tested"] = len(positions) >= 2 and not too_short
                 if row["tested"]:
                     rng = np.random.default_rng([seed, int(uid)])
+                    empty = epochs.get(EMPTY)
                     row |= {"object_xy": [tuple(epochs[p].object_xy) for p in positions],
                             "arena_centre": tuple(ovd.arena_centre), "arena_radius": ovd.arena_radius,
+                            "empty_place_map": _place_map(empty).astype(np.float32)
+                            if empty is not None and empty.time_s > 0 else None,
                             **_ov_score(epochs, positions, ovd.arena_radius, n_shuffles, rng)}
                     f, s = _bayes(epochs, positions, ovd.arena_centre, ovd.arena_radius, n_shuffles, rng)
                     row |= s
@@ -399,6 +406,37 @@ def ov_cells(experiments, **kwargs):
             pd.concat(keep([f for _, f in out]), ignore_index=True))
 
 
+def ov_field_peaks(units):
+    """units with the peak of each tested unit's object-centred map (from the stored OV maps, no recompute):
+    peak_distance_cm / peak_bearing_deg (bin centres; bearing object -> animal, 0 = arena +x, counter-clockwise) and
+    peak_rate_hz of the mean of its per-position maps, over the bins with >= MIN_OCCUPANCY_S in every position (the
+    bins the OV score compares), and peak_distance_cm_<p> / peak_bearing_deg_<p> of each position's own map over the
+    same bins (similar across positions for an OV cell). Distances are from the object's registered centre."""
+    out = units.copy()
+    cols = ["peak_distance_cm", "peak_bearing_deg", "peak_rate_hz",
+            *[f"peak_{v}_{p}" for p in POSITIONS for v in ("distance_cm", "bearing_deg")]]
+    values = {c: np.full(len(out), np.nan) for c in cols}
+    for i, r in enumerate(out.itertuples()):
+        maps = getattr(r, "ov_maps", None)
+        if not getattr(r, "tested", False) or not isinstance(maps, list):
+            continue
+        maps, occ = np.stack(maps).astype(float), np.stack(r.ov_occupancy)
+        ok = (occ >= MIN_OCCUPANCY_S).all(axis=0)
+        if not ok.any():
+            continue
+        n_angle = maps.shape[2]
+
+        def peak(m):
+            d, a = np.unravel_index(np.argmax(np.where(ok, m, -np.inf)), m.shape)
+            return (d + 0.5) * DIST_BIN_CM, (a + 0.5) * 360 / n_angle, m[d, a]
+
+        values["peak_distance_cm"][i], values["peak_bearing_deg"][i], values["peak_rate_hz"][i] = \
+            peak(maps.mean(axis=0))
+        for p, m in zip(r.positions.split(","), maps):
+            values[f"peak_distance_cm_{p}"][i], values[f"peak_bearing_deg_{p}"][i], _ = peak(m)
+    return out.assign(**values)
+
+
 def compare_with_hd(units, hd_tuning, is_hd):
     """units with hd_cell_identity (an HD cell, by is_hd, in any configuration of that identity, all time) and
     hd_cell_any (in any configuration) from hd_cells.transition_tuning rows; NaN = not in the HD analysis."""
@@ -422,15 +460,22 @@ def _unit_row(units, experiment, identity, uid):
     return r.iloc[0]
 
 
-def plot_ov_maps(units, experiment, identity, uid):
+def plot_ov_maps(units, experiment, identity, uid, ovd=None):
     """Top: distance x bearing rate maps (object -> animal; bearing 0 = arena +x, counter-clockwise) per position,
-    bins with < MIN_OCCUPANCY_S blank. Bottom: Cartesian rate maps with the arena wall and the object (x)."""
+    bins with < MIN_OCCUPANCY_S blank. Bottom: Cartesian rate maps with the arena wall and the object (x), then the
+    empty arena with every position's object location marked; the bottom row shares one colour scale. The empty
+    arena map comes from the results, or (results from before it was stored) from ovd = load_ov_data(...)."""
     r = _unit_row(units, experiment, identity, uid)
     positions = r["positions"].split(",")
     n = len(positions)
-    fig = plt.figure(figsize=(3.4 * n, 7.0))
+    empty = r.get("empty_place_map")
+    if (empty is None or (np.isscalar(empty) and pd.isna(empty))) and ovd is not None:
+        e = unit_epochs(ovd, identity, uid).get(EMPTY)
+        empty = _place_map(e) if e is not None and e.time_s > 0 else None
+    has_empty = isinstance(empty, np.ndarray)
+    fig = plt.figure(figsize=(3.4 * (n + 1), 7.0))
     for i, (p, m, occ) in enumerate(zip(positions, r["ov_maps"], r["ov_occupancy"])):
-        ax = fig.add_subplot(2, n, i + 1, projection="polar")
+        ax = fig.add_subplot(2, n + 1, i + 1, projection="polar")
         n_d, n_a = m.shape
         theta = np.linspace(0, 2 * np.pi, n_a + 1)
         rad = np.arange(n_d + 1) * DIST_BIN_CM
@@ -443,15 +488,29 @@ def plot_ov_maps(units, experiment, identity, uid):
         ax.set_rlabel_position(67.5)
         ax.tick_params(axis="y", labelsize=6)
         fig.colorbar(mesh, ax=ax, fraction=0.04, pad=0.1).ax.tick_params(labelsize=6)
-    for i, (p, m, obj) in enumerate(zip(positions, r["place_maps"], r["object_xy"])):
-        ax = fig.add_subplot(2, n, n + i + 1)
-        (cx, cy), rad = r["arena_centre"], r["arena_radius"]
+    (cx, cy), rad = r["arena_centre"], r["arena_radius"]
+    maps = list(r["place_maps"]) + ([empty] if has_empty else [])
+    vmax = max(float(np.nanmax(m)) for m in maps)   # one scale, so the empty arena compares with the positions
+    titles = [f"{identity} {p} (Hz)" for p in positions] + ["empty arena (Hz)"]
+    for i in range(n + 1):
+        ax = fig.add_subplot(2, n + 1, n + 1 + i + 1)
+        if i == n and not has_empty:
+            ax.text(0.5, 0.5, "empty-arena map not in these results:\npass ovd=load_ov_data(...)", ha="center",
+                    va="center", fontsize=8, color=FG, transform=ax.transAxes)
+            ax.set_axis_off()
+            continue
+        m = maps[i]
         extent = (cx - rad, cx - rad + m.shape[1] * PLACE_BIN_CM, cy - rad, cy - rad + m.shape[0] * PLACE_BIN_CM)
-        im = ax.imshow(m, origin="lower", extent=extent, cmap="viridis")
+        im = ax.imshow(m, origin="lower", extent=extent, cmap="viridis", vmin=0, vmax=vmax)
         ax.add_patch(plt.Circle((cx, cy), rad, fill=False, color=FG, lw=1))
-        ax.plot(*obj, marker="x", color="#d95926", ms=9, mew=2)
+        if i < n:
+            ax.plot(*r["object_xy"][i], marker="x", color="#d95926", ms=9, mew=2)
+        else:   # where the object stood in each position
+            for p, obj in zip(positions, r["object_xy"]):
+                ax.plot(*obj, marker="x", color=FG, ms=7, mew=1.5, alpha=0.7)
+                ax.annotate(p, obj, xytext=(4, 4), textcoords="offset points", color=FG, fontsize=7)
         ax.set_aspect("equal")
-        ax.set_title(f"{identity} {p} (Hz)", fontsize=9)
+        ax.set_title(titles[i], fontsize=9)
         ax.tick_params(labelsize=6)
         fig.colorbar(im, ax=ax, fraction=0.04).ax.tick_params(labelsize=6)
     flags = ", ".join(f"{name} {'yes' if r.get(col) else 'no'}" for name, col in
@@ -508,6 +567,38 @@ def plot_bayes_fields(ovd, identity, uid, variant="corrected", fields=None):
         ax.set_aspect("equal")
         ax.tick_params(labelsize=6)
     fig.suptitle(f"{ovd.experiment} · uid {uid} · Bayesian field posterior ({variant})", fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
+def plot_field_distances(units, fields=None, criterion="ov_cell_score", variant="corrected"):
+    """Distance of the field from the object, per identity: the map peak (ov_field_peaks) of the units passing
+    `criterion` (bars), of every tested unit (grey outline: what the arena geometry and behaviour allow), and, if
+    `fields` is given, the confirmed Bayesian fields of `variant` (orange outline; these sit closer to the object
+    than the true field where the animal dwells there, see the module doc). DIST_BIN_CM bins."""
+    if "peak_distance_cm" not in units:
+        units = ov_field_peaks(units)
+    identities = [i for i in IDENTITIES if i in set(units["identity"])]
+    top = float(np.nanmax(units["peak_distance_cm"])) if units["peak_distance_cm"].notna().any() else 100.0
+    edges = np.arange(0, top + DIST_BIN_CM, DIST_BIN_CM)
+    fig, axes = plt.subplots(1, len(identities), figsize=(4.8 * len(identities), 3.8), squeeze=False)
+    for ax, identity in zip(axes[0], identities):
+        mine = units[units["identity"].eq(identity) & units["tested"].eq(True)]
+        chosen = mine[mine[criterion].eq(True)]["peak_distance_cm"].dropna()
+        ax.hist(mine["peak_distance_cm"].dropna(), bins=edges, histtype="step", color=FG, alpha=0.5, lw=1,
+                label=f"all tested (n = {mine['peak_distance_cm'].notna().sum()})")
+        ax.hist(chosen, bins=edges, color=SUMMARY_COLOURS[0], rwidth=0.9,
+                label=f"{criterion} (n = {len(chosen)})")
+        if fields is not None and len(fields):
+            conf = fields[fields["identity"].eq(identity) & fields["variant"].eq(variant) & fields["confirmed"].eq(True)]
+            ax.hist(conf["distance_cm"], bins=edges, histtype="step", color=SUMMARY_COLOURS[1], lw=1.5,
+                    label=f"Bayesian confirmed fields, {variant} (n = {len(conf)})")
+        if len(chosen):
+            ax.axvline(chosen.median(), color=SUMMARY_COLOURS[0], ls="--", lw=1)
+        ax.set_xlabel("field distance from the object centre (cm)")
+        ax.set_title(identity, fontsize=9)
+        ax.legend(fontsize=7, frameon=False)
+    axes[0, 0].set_ylabel("count")
     fig.tight_layout()
     return fig
 
