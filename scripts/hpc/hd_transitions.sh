@@ -16,7 +16,7 @@
 # =============================================================================
 
 #SBATCH --job-name=hd-transitions
-#SBATCH --partition=cpu
+#SBATCH --partition=cpu_branco
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8                     # FETCH_THREADS = 8 parallel blob reads (utils/dj_queries.py)
