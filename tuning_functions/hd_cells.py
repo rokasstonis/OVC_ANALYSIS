@@ -32,6 +32,8 @@ Test     Tuning curves nap.compute_tuning_curves (BINS bins over 0..2pi) and nap
          preferred direction (mean vector angle), peak rate (smoothed) and stability_r (Pearson r of the smoothed
          curves of the first and second half of the analysed frames). Add criteria on these if you want stricter
          HD cells (e.g. p_mvl < ALPHA and stability_r > 0.5).
+Coverage min_bin_s (time facing the least visited bin) and occupancy_mvl (how unevenly directions were sampled, 0 =
+         evenly) over each tested unit's analysed time, to drop poorly or unevenly sampled periods.
 Head direction: Kinematics head_direction (ear axis; deg, 0 = arena +x, counter-clockwise), frames with
 head_direction_confidence >= MIN_HD_CONFIDENCE; same frame as the arena plots.
 
@@ -79,7 +81,7 @@ UID_FACTOR = 100000        # uid = insertion_number * UID_FACTOR + global_unit
 ID_COLUMNS = ["subject", "insertion_number", "electrode_group", "global_unit", "label", "n_blocks", "block_units"]
 RESULT_COLUMNS = ["tracked_s", "tracked_fraction", "analysed_s", "n_spikes", "tested", "excluded", "mean_rate_hz",
                   "mi_bits_per_spike", "mi_bits_per_s", "mi_null_q", "p_mi", "mvl", "p_mvl", "preferred_deg",
-                  "peak_rate_hz", "stability_r"]
+                  "peak_rate_hz", "stability_r", "min_bin_s", "occupancy_mvl"]
 
 # transitions between landmark configurations
 TRANSITION_LANDMARKS = r"(shelter|object) [123]"   # configurations compared (lower case); sleep, trace, ... break the chain
@@ -87,6 +89,7 @@ MAX_GAP_MIN = 15.0         # A -> B only if B is alone at most this long after A
 MAX_SHIFT_DEG = 2 * 360 / BINS   # "kept" its preferred direction: within 2 bins (12 deg)
 LIGHTS = ("all", "light", "dark")  # tuning over all time, and over light / dark time only (LightPeriod)
 CACHE_DIR = Path(__file__).resolve().parents[1] / "results" / "hd_transitions"
+CACHE_VERSION = 2          # 1: + tuning curves, 2: + head-direction coverage; periods cached by older ones are recomputed
 POOLS = ["within", "across"]
 TYPES = ["shelter → shelter", "object → object", "shelter → object", "object → shelter"]
 OUTCOMES = ["kept", "shifted", "gained", "lost"]
@@ -311,8 +314,11 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
     Returns a namespace: summary (Series: hours of the epoch, with ephys, analysed; unit counts), units (one row
     per unit with IDs, tracked_s, tracked_fraction, tracked_throughout, analysed_s, n_spikes, tested, excluded,
     mean_rate_hz, mi_bits_per_spike, mi_bits_per_s, mi_null_q, p_mi, mvl, p_mvl, preferred_deg, peak_rate_hz,
-    stability_r, hd_cell), tuning_curves (xarray unit x head_direction, Hz, tested units), null_mi {uid: array},
-    epoch, analysis_ep, periods."""
+    stability_r, min_bin_s, occupancy_mvl, hd_cell), tuning_curves (xarray unit x head_direction, Hz, tested units),
+    occupancy_s {uid: s per bin}, null_mi {uid: array}, epoch, analysis_ep, periods.
+    Head-direction coverage (tested units, over the unit's own analysed time): min_bin_s = time facing the least
+    visited bin; occupancy_mvl = vector length of the time per direction (0 = every direction sampled equally,
+    1 = always one direction; a biased sampling can make state-dependent firing look tuned)."""
     s = session
     table = s.periods if periods is None else select_periods(s.experiment, periods, s.db)
     epoch = _intervals(to_seconds(table["start"], s.ref), to_seconds(table["end"], s.ref))
@@ -355,7 +361,7 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
 
     rng = np.random.default_rng(seed)
     min_shift = int(round(MIN_SHIFT_S * s.fs))
-    curves, null_mi = [], {}
+    curves, null_mi, occupancy_s = [], {}, {}
     for ep_u, uids in groups.values():
         tc = nap.compute_tuning_curves(s.spikes[uids], s.hd, bins=edges, epochs=ep_u, fs=s.fs,
                                        feature_names=["head_direction"])
@@ -364,6 +370,7 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
         frames = s.hd.restrict(ep_u)
         t_f, b_f = frames.index.values, _bin_index(frames.values, edges)
         occupancy = np.bincount(b_f, minlength=bins).astype(float)
+        coverage = {"min_bin_s": float(occupancy.min() / s.fs), "occupancy_mvl": float(_mean_vector(occupancy, centres)[0])}
         half = len(b_f) // 2
         for uid in uids:
             idx = _closest_frame(t_f, s.spikes[uid].restrict(ep_u).index.values)
@@ -381,9 +388,10 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
                 "p_mi": (1 + np.sum(null >= mi_obs)) / (1 + n_shuffles),
                 "mvl": float(mvl), "p_mvl": (1 + np.sum(null_mvl >= mvl)) / (1 + n_shuffles),
                 "preferred_deg": float(preferred), "peak_rate_hz": float(_smooth(observed).max()),
-                "stability_r": float(np.corrcoef(_smooth(first), _smooth(second))[0, 1]),
+                "stability_r": float(np.corrcoef(_smooth(first), _smooth(second))[0, 1]), **coverage,
             })
             null_mi[uid] = null
+            occupancy_s[uid] = occupancy / s.fs
         curves.append(xr.DataArray(tc.values, coords=tc.coords, dims=tc.dims))  # occupancy attrs differ per group
 
     units = pd.DataFrame(list(rows.values())).set_index("uid").reindex(columns=RESULT_COLUMNS)  # all, if none tested
@@ -403,8 +411,8 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
               f"some point, {summary['tracked_throughout']} throughout (>= {THROUGHOUT:.0%}), {summary['tested']} "
               f"tested, {summary['hd_cells']} HD cells (p_mi < {alpha})")
     tuning_curves = xr.concat(curves, dim="unit") if curves else None
-    return SimpleNamespace(summary=summary, units=units, tuning_curves=tuning_curves, null_mi=null_mi, epoch=epoch,
-                           analysis_ep=analysis_ep, periods=table, centres=centres)
+    return SimpleNamespace(summary=summary, units=units, tuning_curves=tuning_curves, occupancy_s=occupancy_s,
+                           null_mi=null_mi, epoch=epoch, analysis_ep=analysis_ep, periods=table, centres=centres)
 
 
 def compare(results, metrics=("tracked_fraction", "tested", "hd_cell", "mi_bits_per_spike", "p_mi", "preferred_deg")):
@@ -485,10 +493,10 @@ def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=No
     Slow the first time: spikes are fetched period by period. Each period's results are saved to
     cache_dir/<experiment>__<settings hash>.pkl as soon as they are computed (the hash covers every setting that
     changes them), so an interrupted run resumes where it stopped and a finished one loads in seconds. Periods cached
-    before tuning curves were stored are recomputed (their old rows stay until then).
+    by an older version (CACHE_VERSION) are recomputed (their old rows stay until then).
     Returns (units, summary): one row per unit x period x light (experiment, landmark, instance, light, IDs, the
-    hd_tuning columns and tuning_curve: Hz per head-direction bin, unsmoothed, tested units only; no block_units),
-    and one row per period x light (the hd_tuning summary)."""
+    hd_tuning columns, tuning_curve: Hz per head-direction bin, unsmoothed, and occupancy_s: s per bin, both for
+    tested units only; no block_units), and one row per period x light (the hd_tuning summary)."""
     db = _db(db)
     experiments = [experiments] if isinstance(experiments, str) else list(experiments)
     if transitions is None:
@@ -507,7 +515,8 @@ def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=No
         path = Path(cache_dir) / f"{exp}__{tag}.pkl"
         cache = pd.read_pickle(path) if path.exists() else {"units": pd.DataFrame(), "summary": pd.DataFrame()}
         s = cache["summary"]
-        ok = s["curves"].eq(True) if "curves" in s else pd.Series(False, index=s.index)  # older caches: no curves
+        ok = (s["cache_version"].ge(CACHE_VERSION) if "cache_version" in s
+              else pd.Series(False, index=s.index))   # older caches lack curves / coverage
         cached = set(zip(s["landmark"], s["instance"])) if len(s) else set()
         done = set(zip(s["landmark"][ok], s["instance"][ok])) if len(s) else set()
         todo = sorted(needed - done, key=lambda k: seq.loc[k, "sole_start"])
@@ -515,7 +524,7 @@ def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=No
             hours = sum(seq.loc[k, "sole_h"] for k in todo)
             stale = len(needed & cached - done)
             print(f"{exp}: {len(needed)} periods, {len(needed) - len(todo)} cached, {len(todo)} to compute "
-                  f"({hours:.1f} h of recording{f'; {stale} cached without tuning curves' if stale else ''}) -> {path}")
+                  f"({hours:.1f} h of recording{f'; {stale} cached by an older version' if stale else ''}) -> {path}")
         for lm, inst in todo:
             t0 = time.time()
             sess = load_session(exp, periods=(lm, int(inst)), labels=labels, db=db, verbose=verbose)
@@ -527,8 +536,10 @@ def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=No
                 key = {"experiment": exp, "landmark": lm, "instance": int(inst), "light": light}
                 tc = {} if r.tuning_curves is None else dict(zip(r.tuning_curves["unit"].values, r.tuning_curves.values))
                 new_units.append(r.units.drop(columns="block_units")
-                                 .assign(**key, tuning_curve=r.units["uid"].map(lambda uid: tc.get(uid))))
-                new_summary.append({**key, **r.summary.drop(["experiment", "light"]).to_dict(), "curves": True})
+                                 .assign(**key, tuning_curve=r.units["uid"].map(lambda uid: tc.get(uid)),
+                                         occupancy_s=r.units["uid"].map(lambda uid: r.occupancy_s.get(uid))))
+                new_summary.append({**key, **r.summary.drop(["experiment", "light"]).to_dict(),
+                                    "cache_version": CACHE_VERSION})
             other = lambda d: d[~(d["landmark"].eq(lm) & d["instance"].eq(inst))] if len(d) else d  # drops stale rows
             cache = {"units": pd.concat([d for d in (other(cache["units"]), *new_units) if len(d)], ignore_index=True),
                      "summary": pd.concat([d for d in (other(cache["summary"]), pd.DataFrame(new_summary)) if len(d)],
