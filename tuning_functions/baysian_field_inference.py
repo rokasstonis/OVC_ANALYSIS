@@ -99,17 +99,16 @@ Conventions
   (Sigma) defaults to identity but is exposed as an override.
 """
  
-from __future__ import annotations
- 
 from dataclasses import dataclass
 from typing import Optional, Sequence
  
 import numpy as np
+from scipy.signal import fftconvolve
 from scipy.spatial import cKDTree
 from scipy.ndimage import maximum_filter
 from tqdm import tqdm
- 
-from spatial_score import SpatialContext, match_spikes_to_position
+
+from tuning_functions.spatial_score import SpatialContext, match_spikes_to_position
 
 # --------------------------------------------------------------------------
 # 1. Candidate bin centres + continuous spike positions
@@ -197,6 +196,37 @@ def _log_likelihood_from_neighbors(
     return float(np.sum(np.log(terms)))
  
  
+def _kernel_sum_map(
+    points_xy: np.ndarray,
+    weights: Optional[np.ndarray],
+    xx: np.ndarray,
+    yy: np.ndarray,
+    radius: float,
+    floor: float,
+    precision: np.ndarray,
+    upsample: int = 3,
+) -> np.ndarray:
+    """sum_j w_j * log(b + exp(-0.5 * (p_j - pos) @ Sigma^-1 @ (p_j - pos)^T)) over the points within `radius` of
+    each grid point pos, as one FFT convolution: the points are histogrammed on a grid `upsample` times finer than
+    xx/yy (odd, so each grid point is a fine-cell centre) and convolved with the per-point term. Equal to the
+    point-by-point sum up to moving each point to its fine-cell centre (<= half a fine cell, 1/6 cm by default)."""
+    if upsample % 2 != 1:
+        raise ValueError("upsample must be odd")
+    step = float(xx[0, 1] - xx[0, 0]) if xx.shape[1] > 1 else float(yy[1, 0] - yy[0, 0])
+    h = step / upsample
+    x0, y0 = xx[0, 0] - step / 2, yy[0, 0] - step / 2
+    ny, nx = xx.shape[0] * upsample, xx.shape[1] * upsample
+    hist = np.histogram2d(points_xy[:, 1], points_xy[:, 0], bins=[ny, nx],
+                          range=[[y0, y0 + ny * h], [x0, x0 + nx * h]], weights=weights)[0]
+    m = int(np.ceil(radius / h))
+    ox, oy = np.meshgrid(np.arange(-m, m + 1) * h, np.arange(-m, m + 1) * h, indexing="xy")
+    d = np.stack([ox, oy], axis=-1)
+    maha_sq = np.einsum("...i,ij,...j->...", d, precision, d)
+    kernel = np.where(ox**2 + oy**2 < radius**2, np.log(floor + np.exp(-0.5 * maha_sq)), 0.0)
+    total = fftconvolve(hist, kernel, mode="same")   # symmetric kernel: convolution = correlation
+    return total[upsample // 2::upsample, upsample // 2::upsample]
+
+
 def compute_likelihood_map(
     spike_xy: np.ndarray,
     xx: np.ndarray,
@@ -204,26 +234,54 @@ def compute_likelihood_map(
     radius: float,
     floor: float = 1.1,
     covariance: Optional[np.ndarray] = None,
+    frame_xy: Optional[np.ndarray] = None,
+    frame_dt: Optional[np.ndarray] = None,
+    method: str = "fft",
 ) -> dict:
     """Log-likelihood map (and its numerically-stable relative-likelihood)
     that the firing field is centred at each candidate bin.
- 
+
+    method "fft" (default) evaluates the paper's sum for every grid point at once (_kernel_sum_map); "exact" is the
+    original per-grid-point loop (slow: one Python call per bin; kept as the reference).
+
+    Occupancy correction (frame_xy = (n_frames, 2) positions, frame_dt = their durations): the paper's likelihood
+    sums over spikes only, so it is highest where the animal spent most time, whatever the cell's tuning. With frames
+    given, 'log_likelihood_corrected' also subtracts what a cell firing at its mean rate r everywhere would add:
+    log L(pos) - r * sum_frames dt * log(b + exp(-0.5 * (frame - pos) @ Sigma^-1 @ (frame - pos)^T)), i.e. the
+    excess of spikes near pos over what the time spent there predicts; its relative map is
+    'relative_likelihood_corrected'.
+
     Returns dict with 'log_likelihood' (raw, same shape as xx/yy) and
-    'relative_likelihood' = exp(log_likelihood - log_likelihood.max()).
+    'relative_likelihood' = exp(log_likelihood - log_likelihood.max()) (+ the corrected pair if frames are given).
     """
     precision = np.eye(2) if covariance is None else np.linalg.inv(np.asarray(covariance, dtype=float))
- 
     grid_shape = xx.shape
     grid_points = np.column_stack([xx.ravel(), yy.ravel()])
-    neighbor_lists = _neighbor_lists(spike_xy, grid_points, radius)
- 
-    log_likelihood = np.array([
-        _log_likelihood_from_neighbors(spike_xy, grid_points[i], neighbor_lists[i], floor, precision)
-        for i in range(grid_points.shape[0])
-    ]).reshape(grid_shape)
- 
-    relative_likelihood = np.exp(log_likelihood - np.nanmax(log_likelihood))
-    return {"log_likelihood": log_likelihood, "relative_likelihood": relative_likelihood}
+
+    def kernel_sum(points, weights):
+        if len(points) == 0:
+            return np.zeros(grid_shape)
+        if method == "fft":
+            return _kernel_sum_map(points, weights, xx, yy, radius, floor, precision)
+        neighbor_lists = _neighbor_lists(points, grid_points, radius)
+        w = np.ones(len(points)) if weights is None else np.asarray(weights, dtype=float)
+        return np.array([
+            float(np.sum(w[idx] * np.log(floor + np.exp(-0.5 * np.einsum(
+                "ij,jk,ik->i", points[idx] - grid_points[i], precision, points[idx] - grid_points[i])))))
+            if len(idx) else 0.0
+            for i, idx in enumerate(neighbor_lists)
+        ]).reshape(grid_shape)
+
+    log_likelihood = kernel_sum(np.asarray(spike_xy, dtype=float).reshape(-1, 2), None)
+    out = {"log_likelihood": log_likelihood,
+           "relative_likelihood": np.exp(log_likelihood - np.nanmax(log_likelihood))}
+    if frame_xy is not None:
+        frame_dt = np.asarray(frame_dt, dtype=float)
+        mean_rate = len(spike_xy) / frame_dt.sum() if frame_dt.sum() > 0 else 0.0
+        corrected = log_likelihood - mean_rate * kernel_sum(np.asarray(frame_xy, dtype=float), frame_dt)
+        out["log_likelihood_corrected"] = corrected
+        out["relative_likelihood_corrected"] = np.exp(corrected - np.nanmax(corrected))
+    return out
 
 # --------------------------------------------------------------------------
 # 3. Prior

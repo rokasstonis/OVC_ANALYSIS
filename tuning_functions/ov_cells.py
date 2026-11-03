@@ -1,0 +1,545 @@
+"""Object-vector (OV) cells: does a unit fire at a fixed distance and allocentric bearing from an object, so that its
+field moves with the object? Two strategies, run on the same units and epochs (Andersson et al., 2021). Used by
+notebooks/OV_cells.ipynb and scripts/run_ov_cells.py (HPC: scripts/hpc/ov_cells.sh).
+
+    from tuning_functions import ov_cells as ov
+    ov.epoch_periods("ProjectAeonOVC-2026-09-14_001")                       # the periods analysed
+    units, fields = ov.ov_cells(EXPERIMENTS, min_speed=3, db=db)           # cached per experiment
+    units = ov.compare_with_hd(units, hd_tuning, is_hd)                    # beside the HD-cell flags
+
+Epochs   Per experiment and object identity (Shelter, Object): one epoch per position 1-3, pooling every instance of
+         that position (only the time it was the only landmark present, hd_cells.landmark_sequence), and the empty
+         arena (every "none" period). Frames: valid head position (Kinematics head_position, ear midpoint, cm) at
+         speed >= min_speed. Maps are compared only across different positions, so a place cell can't score by
+         matching the same position. Pooled instances are aligned on the object: positions shifted by (mean centre
+         of the position - that instance's centre). Object location = registered centre (ObjectRegistration).
+Units    UnitMatching global units keyed by uid = insertion_number * 100000 + global_unit, as hd_cells (join the two on
+         experiment + uid). Each unit uses only the frames within its recorded time (hd_cells.load_session
+         coverage); the frames of an epoch are joined end to end on a continuous clock, so the time-based functions
+         of spatial_score / ov_score / confirmatory_tests (spike matching, circular shifts, ROI time) don't count
+         the gaps. A unit is tested with >= MIN_SPIKES spikes in at least two position epochs.
+Strategy 1  OV score (ov_score.py): distance x bearing (object -> animal) rate maps per position (DIST_BIN_CM x
+         ANGLE_BIN_DEG bins, smoothed OV_SMOOTH_BINS), mean pairwise Pearson r over bins with >= MIN_OCCUPANCY_S in
+         both maps, against N_SHUFFLES circular shifts per epoch: ov_cell_score = above their PERCENTILE.
+         place_r = the same correlation of Cartesian rate maps (a place cell: high place_r, low ov_score).
+Strategy 2  Bayesian fields (baysian_field_inference.py) + confirmatory tests (confirmatory_tests.py), for each
+         variant: "paper" (the likelihood as published) and "corrected" (minus what a cell firing at its mean rate
+         everywhere would give, so heavily visited places don't win). Per position P: fields with the prior at the
+         object in P; empty-arena fields with the same prior; new = no empty field within NEW_FIELD_CM (not tested if
+         the empty arena has < MIN_EMPTY_S or < MIN_SPIKES); each new field's vector (field - object) is moved onto
+         every other position Q, where the ROI_RADIUS_CM circle at object_Q + vector must beat its circular shifts
+         (p < ROI_ALPHA, with >= ROI_MIN_S in it and its centre in the arena). Confirmed = significant in every
+         testable Q (at least one); ov_cell_bayes_<variant> = any confirmed field. place_rate_<Q> = the rate at the
+         field's old room location in Q (high for a place field, not for an OV field).
+"""
+
+import hashlib
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from behavioural_functions import exploration_patterns as expt
+from behavioural_functions.escape_stats import FG
+from tuning_functions import baysian_field_inference as bfi
+from tuning_functions import confirmatory_tests as ct
+from tuning_functions import hd_cells as hd
+from tuning_functions import ov_score as ovs
+from tuning_functions import spatial_score as sps
+from utils.dj_queries import experiment_end, to_seconds
+
+IDENTITIES = ("Shelter", "Object")
+POSITIONS = ("1", "2", "3")
+EMPTY = "empty"
+LANDMARKS = r"(shelter|object) [123]"   # lower-case landmark names analysed
+MIN_SPIKES = 100           # per epoch, for a unit to be tested in it
+MIN_EMPTY_S = 600.0        # empty-arena time needed for the new-field criterion
+DIST_BIN_CM = 5.0          # OV maps
+ANGLE_BIN_DEG = 10.0
+OV_SMOOTH_BINS = 1.5
+MIN_OCCUPANCY_S = 0.5      # bins with less time in either map don't enter the correlations
+PLACE_BIN_CM = 5.0         # Cartesian maps (place control, and the grid the Bayesian 1 cm grid spans)
+PLACE_SMOOTH_BINS = 2.0
+N_SHUFFLES = 200
+MIN_SHIFT_S = 20.0
+PERCENTILE = 99.0
+FIELD_BIN_CM = 1.0         # Bayesian evaluation grid
+SELECTOR_RADIUS_CM = 15.0
+FLOOR = 1.1
+LAMBDA_SCALE = 400.0       # prior variance (cm^2): sd 20 cm around the object
+N_CANDIDATES = 50
+MIN_SEPARATION_CM = 10.0
+NEW_FIELD_CM = 2.0
+ROI_RADIUS_CM = 15.0
+ROI_MIN_S = 10.0
+ROI_ALPHA = 0.01
+VARIANTS = ("paper", "corrected")
+DATA_VERSION = 1
+CACHE_DIR = Path(__file__).resolve().parents[1] / "results" / "ov_cells"
+ID_COLUMNS = ["subject", "insertion_number", "electrode_group", "global_unit", "label"]
+SUMMARY_COLOURS = ("#3987e5", "#d95926")   # OV cells / of which HD cells, CVD-checked on black
+LOG_POSTERIOR_RANGE = 30.0  # plot_bayes_fields colour scale: log10 posterior / peak from -this to 0 (thousands
+                            # of spikes make the posterior extremely peaked)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# periods and data
+
+def epoch_periods(experiment, db=None):
+    """The periods analysed, in time order: identity ("Shelter" / "Object" / "empty"), position ("1".."3" /
+    "empty"), landmark, instance, sole [(start, end)] (time the landmark was the only one present; the whole period
+    for the empty arena), sole_h, object_xy (registered centre in cm, NaN for the empty arena)."""
+    db = hd._db(db)
+    seq = hd.landmark_sequence(experiment, db)
+    seq = seq[seq["landmark"].str.lower().str.fullmatch(LANDMARKS)]
+    periods = expt.landmark_periods(experiment, db)
+    object_ids = periods.set_index(["landmark", "instance"])["object_ids"]
+    objects = pd.DataFrame((db.behav.ObjectRegistration.Object & {"experiment_name": experiment})
+                           .proj("object_onset", "centre_x_cm", "centre_y_cm").to_dicts()).set_index("object_id")
+    rows = []
+    for p in seq.itertuples():
+        ids = [int(i) for i in object_ids.loc[(p.landmark, p.instance)]]
+        centre = objects.loc[ids].sort_values("object_onset").iloc[-1]   # the period's last registration
+        identity, position = p.landmark.split()
+        rows.append({"identity": identity, "position": position, "landmark": p.landmark, "instance": int(p.instance),
+                     "sole": p.sole, "sole_h": p.sole_h,
+                     "object_xy": (float(centre["centre_x_cm"]), float(centre["centre_y_cm"]))})
+    end = experiment_end(db, experiment)
+    for p in periods[periods["landmark"] == "none"].itertuples():
+        e = end if pd.isna(p.end) else p.end
+        rows.append({"identity": EMPTY, "position": EMPTY, "landmark": "none", "instance": int(p.instance),
+                     "sole": [(p.start, e)], "sole_h": (e - p.start).total_seconds() / 3600,
+                     "object_xy": (np.nan, np.nan)})
+    out = pd.DataFrame(rows)
+    out["start"] = [w[0][0] for w in out["sole"]]
+    return out.sort_values("start").drop(columns="start").reset_index(drop=True)
+
+
+def _extract(sess, period, min_speed):
+    """Analysed frames (t, x, y) of one loaded period and, per unit, its spike times and recorded time in them."""
+    f = sess.frames
+    t = f["t"].values
+    sel = f["x"].notna().values & f["y"].notna().values
+    if min_speed is not None:
+        sel &= f["speed"].values >= min_speed
+    in_sole = np.zeros(len(t), dtype=bool)
+    for a, b in period["sole"]:
+        a_s, b_s = to_seconds([a, b], sess.ref)
+        in_sole |= (t >= a_s) & (t < b_s)
+    sel &= in_sole
+    ep = hd._frame_intervals(t, sel, sess.dt)
+    spikes, coverage = {}, {}
+    for uid in sess.spikes.keys():
+        cov = sess.coverage[uid].intersect(ep)
+        if cov.tot_length() > 0:
+            spikes[int(uid)] = sess.spikes[uid].restrict(cov).index.values
+            coverage[int(uid)] = (np.asarray(cov.start), np.asarray(cov.end))
+    return {"identity": period["identity"], "position": period["position"], "landmark": period["landmark"],
+            "instance": int(period["instance"]), "object_xy": period["object_xy"], "dt": float(sess.dt),
+            "t": t[sel], "x": f["x"].values[sel], "y": f["y"].values[sel], "spikes": spikes, "coverage": coverage}
+
+
+def load_ov_data(experiment, min_speed=None, labels=hd.LABELS, cache_dir=CACHE_DIR, db=None, verbose=True):
+    """Frames and spikes of every analysed period of an experiment (epoch_periods), fetched one period at a time
+    with hd_cells.load_session and cached in cache_dir/<experiment>__data__<hash>.pkl as each period is done (the
+    slow part; run on the HPC). Returns a namespace: experiment, periods (epoch_periods), data {(landmark,
+    instance): frames / spikes / coverage}, units (uid + IDs), arena_centre, arena_radius."""
+    db = hd._db(db)
+    periods = epoch_periods(experiment, db)
+    settings = {"min_speed": None if min_speed is None else float(min_speed),
+                "labels": tuple(map(str, labels or ())), "version": DATA_VERSION}
+    tag = hashlib.md5(repr(sorted(settings.items())).encode()).hexdigest()[:8]
+    path = Path(cache_dir) / f"{experiment}__data__{tag}.pkl"
+    if path.exists():
+        cache = pd.read_pickle(path)
+    else:
+        centre, radius = expt._arena(db, experiment)
+        cache = {"data": {}, "units": pd.DataFrame(), "arena": (centre, radius)}
+    todo = [p for p in periods.to_dict("records") if (p["landmark"], p["instance"]) not in cache["data"]]
+    if verbose:
+        print(f"{experiment}: {len(periods)} periods, {len(periods) - len(todo)} loaded, {len(todo)} to load "
+              f"({sum(p['sole_h'] for p in todo):.1f} h) -> {path}")
+    for p in todo:
+        t0 = time.time()
+        sess = hd.load_session(experiment, periods=(p["landmark"], p["instance"]), labels=labels, db=db,
+                               verbose=verbose)
+        cache["data"][(p["landmark"], p["instance"])] = _extract(sess, p, min_speed)
+        ids = sess.units.reset_index()[["uid", *ID_COLUMNS]]
+        cache["units"] = (pd.concat([cache["units"], ids]) if len(cache["units"]) else ids).drop_duplicates("uid")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pd.to_pickle(cache, path)
+        if verbose:
+            print(f"  {p['landmark']} #{p['instance']} loaded in {(time.time() - t0) / 60:.1f} min, saved")
+        del sess
+    centre, radius = cache["arena"]
+    return SimpleNamespace(experiment=experiment, periods=periods, data=cache["data"], units=cache["units"],
+                           arena_centre=np.asarray(centre, dtype=float), arena_radius=float(radius))
+
+
+def _unit_epoch(data, keys, uid, arena):
+    """One unit's epoch from periods `keys` (instances of one position, or the empty arena): its frames within its
+    recorded time, aligned on the object and joined end to end, its spikes on that joined clock, and the
+    SpatialContext over the arena square. None if the unit has no frames there."""
+    xs, ys, spikes, offset = [], [], [], 0
+    objects = np.array([data[k]["object_xy"] for k in keys], dtype=float)
+    centre = objects.mean(axis=0) if np.isfinite(objects).all() else np.array([np.nan, np.nan])
+    dt = data[keys[0]]["dt"]
+    for k, obj in zip(keys, objects):
+        d = data[k]
+        if uid not in d["spikes"]:
+            continue
+        start, end = d["coverage"][uid]
+        i = np.searchsorted(start, d["t"], side="right") - 1
+        inside = (i >= 0) & (d["t"] < end[np.clip(i, 0, None)])
+        t = d["t"][inside]
+        if len(t) < 2:
+            continue
+        shift = centre - obj if np.isfinite(centre).all() else np.zeros(2)
+        xs.append(d["x"][inside] + shift[0])
+        ys.append(d["y"][inside] + shift[1])
+        spikes.append((offset + hd._closest_frame(t, d["spikes"][uid])) * dt)
+        offset += len(t)
+    if not offset:
+        return None
+    (cx, cy), r = arena
+    t_join = np.arange(offset) * dt
+    ctx = sps.prepare_spatial_context(np.concatenate(xs), np.concatenate(ys), t_join, PLACE_BIN_CM,
+                                      x_range=(cx - r, cx + r), y_range=(cy - r, cy + r), position_smooth_window=None)
+    return SimpleNamespace(ctx=ctx, spikes=np.sort(np.concatenate(spikes)), object_xy=centre, time_s=offset * dt)
+
+
+def unit_epochs(ovd, identity, uid, min_spikes=MIN_SPIKES):
+    """{position: epoch} for the positions of `identity` where the unit has >= min_spikes, plus EMPTY (any count;
+    check before use). Epoch: ctx (SpatialContext), spikes (joined clock), object_xy, time_s."""
+    arena = (ovd.arena_centre, ovd.arena_radius)
+    out = {}
+    for position in [*POSITIONS, EMPTY]:
+        keys = [k for k, d in ovd.data.items() if d["position"] == position and
+                (position == EMPTY or d["identity"] == identity)]
+        e = _unit_epoch(ovd.data, keys, uid, arena) if keys else None
+        if e is not None and (position == EMPTY or len(e.spikes) >= min_spikes):
+            out[position] = e
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the two strategies for one unit
+
+def _ov_score(epochs, positions, arena_radius, n_shuffles, rng):
+    """Strategy 1 for one unit: OV score, its shuffle threshold / p, the place-map correlation and the maps."""
+    ov_contexts = [ovs.prepare_ov_position(epochs[p].ctx, *epochs[p].object_xy, bin_size=DIST_BIN_CM,
+                                           angle_bin_rad=np.deg2rad(ANGLE_BIN_DEG), heading_deg=None,
+                                           max_distance=2 * arena_radius) for p in positions]
+    res = ovs.compute_ov_spatial_score([epochs[p].spikes for p in positions], ov_contexts, n_shuffles=n_shuffles,
+                                       min_shift_s=MIN_SHIFT_S, percentile=PERCENTILE,
+                                       smooth_sd_bins=OV_SMOOTH_BINS, min_occupancy_s=MIN_OCCUPANCY_S, rng=rng)
+    null = res.shuffle.shuffled[np.isfinite(res.shuffle.shuffled)]
+    place = [sps.compute_rate_map(epochs[p].spikes, epochs[p].ctx.smoothed_x, epochs[p].ctx.smoothed_y,
+                                  epochs[p].ctx.pos_t, PLACE_BIN_CM, smooth_sd_bins=PLACE_SMOOTH_BINS,
+                                  spatial_context=epochs[p].ctx)["rate_map"] for p in positions]
+    place_r = ovs.ov_score_from_maps(place, [epochs[p].ctx.occupancy_map for p in positions], MIN_OCCUPANCY_S)
+    return {"ov_score": res.ov_score, "ov_threshold": res.shuffle.threshold,
+            "p_ov": (1 + int(np.sum(null >= res.ov_score))) / (1 + len(null)) if len(null) else np.nan,
+            "ov_cell_score": bool(res.shuffle.is_significant), "place_r": place_r,
+            "ov_maps": [m.astype(np.float32) for m in res.rate_maps],
+            "ov_occupancy": [c.occupancy_map.astype(np.float32) for c in ov_contexts],
+            "place_maps": [m.astype(np.float32) for m in place]}
+
+
+def _likelihoods(epochs, keys, xx, yy):
+    """Paper and occupancy-corrected likelihood maps of the epochs `keys` (they don't depend on the prior)."""
+    out = {}
+    for k in keys:
+        ctx = epochs[k].ctx
+        out[k] = bfi.compute_likelihood_map(bfi.spike_positions(epochs[k].spikes, ctx), xx, yy,
+                                            radius=SELECTOR_RADIUS_CM, floor=FLOOR,
+                                            frame_xy=np.column_stack([ctx.smoothed_x, ctx.smoothed_y]),
+                                            frame_dt=np.full(len(ctx.pos_t), np.median(np.diff(ctx.pos_t))))
+    return out
+
+
+def _posterior(likelihood, variant, xx, yy, object_xy, in_arena):
+    rel = likelihood["relative_likelihood" if variant == "paper" else "relative_likelihood_corrected"]
+    return bfi.compute_posterior_map(rel, bfi.compute_prior_map(xx, yy, *object_xy, lambda_scale=LAMBDA_SCALE)) \
+        * in_arena
+
+
+def _bayes(epochs, positions, arena_centre, arena_radius, n_shuffles, rng):
+    """Strategy 2 for one unit: fields of every position and variant, the new-field and ROI tests, and the
+    per-variant counts."""
+    xx, yy = bfi.bayesian_field_grid(epochs[positions[0]].ctx, bin_size=FIELD_BIN_CM)
+    in_arena = np.hypot(xx - arena_centre[0], yy - arena_centre[1]) <= arena_radius
+    empty = epochs.get(EMPTY)
+    empty_ok = empty is not None and empty.time_s >= MIN_EMPTY_S and len(empty.spikes) >= MIN_SPIKES
+    lik = _likelihoods(epochs, [*positions, *([EMPTY] if empty_ok else [])], xx, yy)
+    fields, summary = [], {}
+    for variant in VARIANTS:
+        n_fields = n_new = n_confirmed = 0
+        for P in positions:
+            obj_p = epochs[P].object_xy
+            found = bfi.find_bayesian_fields(_posterior(lik[P], variant, xx, yy, obj_p, in_arena), xx, yy,
+                                             n_candidates=N_CANDIDATES, min_separation=MIN_SEPARATION_CM)
+            if empty_ok:
+                empty_fields = bfi.find_bayesian_fields(_posterior(lik[EMPTY], variant, xx, yy, obj_p, in_arena), xx,
+                                                        yy, n_candidates=N_CANDIDATES, min_separation=MIN_SEPARATION_CM)
+                new = ct.match_new_fields(found, empty_fields, NEW_FIELD_CM)
+            else:
+                new = [None] * len(found)
+            for f, is_new in zip(found, new):
+                v = np.array([f.x, f.y]) - obj_p
+                row = {"variant": variant, "position": P, "field_x": f.x, "field_y": f.y, "vector_x": v[0],
+                       "vector_y": v[1], "distance_cm": float(np.hypot(*v)),
+                       "bearing_deg": float(np.degrees(np.arctan2(v[1], v[0])) % 360), "posterior": f.posterior,
+                       "new": is_new,
+                       "rate_in_field": ct.compute_roi_firing_rate(epochs[P].spikes, epochs[P].ctx, f.x, f.y,
+                                                                   ROI_RADIUS_CM)["rate_hz"],
+                       "empty_rate": ct.compute_roi_firing_rate(empty.spikes, empty.ctx, f.x, f.y,
+                                                                ROI_RADIUS_CM)["rate_hz"] if empty_ok else np.nan}
+                tests = []
+                if is_new is not False:
+                    for Q in positions:
+                        if Q == P:
+                            continue
+                        c = epochs[Q].object_xy + v
+                        roi = ct.roi_shuffle_test(epochs[Q].spikes, epochs[Q].ctx, *c, radius=ROI_RADIUS_CM,
+                                                  n_shuffles=n_shuffles, min_shift_s=MIN_SHIFT_S,
+                                                  percentile=PERCENTILE, rng=rng)
+                        testable = (np.hypot(*(c - arena_centre)) <= arena_radius and roi["time_s"] >= ROI_MIN_S
+                                    and np.isfinite(roi["p"]))
+                        row |= {f"roi_rate_{Q}": roi["rate_hz"], f"roi_threshold_{Q}": roi["threshold_hz"],
+                                f"roi_p_{Q}": roi["p"] if testable else np.nan, f"roi_time_{Q}": roi["time_s"],
+                                f"place_rate_{Q}": ct.compute_roi_firing_rate(epochs[Q].spikes, epochs[Q].ctx, f.x,
+                                                                              f.y, ROI_RADIUS_CM)["rate_hz"]}
+                        if testable:
+                            tests.append(roi["p"] < ROI_ALPHA)
+                row["n_tested_positions"] = len(tests)
+                row["confirmed"] = bool(tests) and all(tests) and is_new is not False
+                fields.append(row)
+                n_fields += 1
+                n_new += bool(is_new)
+                n_confirmed += row["confirmed"]
+        summary |= {f"n_fields_{variant}": n_fields, f"n_new_{variant}": n_new,
+                    f"n_confirmed_{variant}": n_confirmed, f"ov_cell_bayes_{variant}": n_confirmed > 0}
+    summary["new_field_tested"] = empty_ok
+    return fields, summary
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# per experiment, cached
+
+def _settings(min_speed, labels, n_shuffles, seed):
+    names = ["MIN_SPIKES", "MIN_EMPTY_S", "DIST_BIN_CM", "ANGLE_BIN_DEG", "OV_SMOOTH_BINS", "MIN_OCCUPANCY_S",
+             "PLACE_BIN_CM", "PLACE_SMOOTH_BINS", "MIN_SHIFT_S", "PERCENTILE", "FIELD_BIN_CM", "SELECTOR_RADIUS_CM",
+             "FLOOR", "LAMBDA_SCALE", "N_CANDIDATES", "MIN_SEPARATION_CM", "NEW_FIELD_CM", "ROI_RADIUS_CM",
+             "ROI_MIN_S", "ROI_ALPHA", "DATA_VERSION"]
+    return {"min_speed": None if min_speed is None else float(min_speed), "labels": tuple(map(str, labels or ())),
+            "n_shuffles": int(n_shuffles), "seed": int(seed), **{n.lower(): float(globals()[n]) for n in names}}
+
+
+def ov_analysis(experiment, identities=IDENTITIES, min_speed=None, labels=hd.LABELS, n_shuffles=N_SHUFFLES, seed=0,
+                cache_dir=CACHE_DIR, db=None, verbose=True, data=None):
+    """Both strategies for every unit of an experiment, per identity; cached in cache_dir/<experiment>__<hash>.pkl
+    (saved after each identity). data = load_ov_data(...) (loaded / fetched if not given). Returns (units, fields):
+    units = one row per identity x uid (IDs, spikes / time per epoch, tested, OV score columns, place_r, Bayesian
+    counts and flags, maps for plot_ov_maps); fields = one row per Bayesian field (module doc)."""
+    tag = hashlib.md5(repr(sorted(_settings(min_speed, labels, n_shuffles, seed).items())).encode()).hexdigest()[:8]
+    path = Path(cache_dir) / f"{experiment}__{tag}.pkl"
+    cache = pd.read_pickle(path) if path.exists() else {"units": pd.DataFrame(), "fields": pd.DataFrame(), "done": []}
+    todo = [i for i in identities if i not in cache["done"]]
+    if verbose:
+        print(f"{experiment}: {len(identities) - len(todo)} of {len(identities)} identities analysed -> {path}")
+    if todo:
+        ovd = data if data is not None else load_ov_data(experiment, min_speed, labels, cache_dir, db, verbose)
+        ids = ovd.units.set_index("uid")
+        for identity in todo:
+            t0 = time.time()
+            units, fields = [], []
+            positions_any = sorted({d["position"] for d in ovd.data.values() if d["identity"] == identity})
+            for uid in sorted(ids.index):
+                epochs = unit_epochs(ovd, identity, uid)
+                positions = [p for p in POSITIONS if p in epochs]
+                row = {"experiment": experiment, "identity": identity, "uid": int(uid), **ids.loc[uid].to_dict(),
+                       "positions": ",".join(positions), "n_positions": len(positions),
+                       **{f"spikes_{p}": len(epochs[p].spikes) if p in epochs else 0 for p in [*POSITIONS, EMPTY]},
+                       **{f"time_{p}": epochs[p].time_s if p in epochs else 0.0 for p in [*POSITIONS, EMPTY]}}
+                too_short = any(epochs[p].time_s <= 2 * MIN_SHIFT_S for p in positions)
+                row["tested"] = len(positions) >= 2 and not too_short
+                if row["tested"]:
+                    rng = np.random.default_rng([seed, int(uid)])
+                    row |= {"object_xy": [tuple(epochs[p].object_xy) for p in positions],
+                            "arena_centre": tuple(ovd.arena_centre), "arena_radius": ovd.arena_radius,
+                            **_ov_score(epochs, positions, ovd.arena_radius, n_shuffles, rng)}
+                    f, s = _bayes(epochs, positions, ovd.arena_centre, ovd.arena_radius, n_shuffles, rng)
+                    row |= s
+                    fields += [{"experiment": experiment, "identity": identity, "uid": int(uid), **x} for x in f]
+                units.append(row)
+            cache = {"units": pd.concat([d for d in (cache["units"], pd.DataFrame(units)) if len(d)],
+                                        ignore_index=True),
+                     "fields": pd.concat([d for d in (cache["fields"], pd.DataFrame(fields)) if len(d)],
+                                         ignore_index=True),
+                     "done": cache["done"] + [identity], "arena": (ovd.arena_centre, ovd.arena_radius)}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            pd.to_pickle(cache, path)
+            if verbose:
+                tested = sum(u["tested"] for u in units)
+                print(f"  {identity} (positions {', '.join(positions_any)}): {tested} of {len(units)} units tested, "
+                      f"{(time.time() - t0) / 60:.1f} min, saved")
+    return cache["units"], cache["fields"]
+
+
+def ov_cells(experiments, **kwargs):
+    """ov_analysis for several experiments, concatenated: (units, fields)."""
+    experiments = [experiments] if isinstance(experiments, str) else list(experiments)
+    out = [ov_analysis(exp, **kwargs) for exp in experiments]
+    keep = lambda frames: [d for d in frames if len(d)] or [pd.DataFrame()]
+    return (pd.concat(keep([u for u, _ in out]), ignore_index=True),
+            pd.concat(keep([f for _, f in out]), ignore_index=True))
+
+
+def compare_with_hd(units, hd_tuning, is_hd):
+    """units with hd_cell_identity (an HD cell, by is_hd, in any configuration of that identity, all time) and
+    hd_cell_any (in any configuration) from hd_cells.transition_tuning rows; NaN = not in the HD analysis."""
+    t = hd_tuning[hd_tuning["light"] == "all"].copy()
+    t["hd"] = is_hd(t).eq(True)
+    t["identity"] = t["landmark"].str.split().str[0]
+    per_identity = t.groupby(["experiment", "identity", "uid"])["hd"].any().rename("hd_cell_identity").reset_index()
+    anywhere = t.groupby(["experiment", "uid"])["hd"].any().rename("hd_cell_any").reset_index()
+    return (units.drop(columns=["hd_cell_identity", "hd_cell_any"], errors="ignore")
+            .merge(per_identity, on=["experiment", "identity", "uid"], how="left")
+            .merge(anywhere, on=["experiment", "uid"], how="left"))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# plots
+
+def _unit_row(units, experiment, identity, uid):
+    r = units[(units["experiment"] == experiment) & (units["identity"] == identity) & (units["uid"] == uid)]
+    if not len(r) or not r["tested"].iloc[0]:
+        raise ValueError(f"uid {uid} not tested for {identity} in {experiment}")
+    return r.iloc[0]
+
+
+def plot_ov_maps(units, experiment, identity, uid):
+    """Top: distance x bearing rate maps (object -> animal; bearing 0 = arena +x, counter-clockwise) per position,
+    bins with < MIN_OCCUPANCY_S blank. Bottom: Cartesian rate maps with the arena wall and the object (x)."""
+    r = _unit_row(units, experiment, identity, uid)
+    positions = r["positions"].split(",")
+    n = len(positions)
+    fig = plt.figure(figsize=(3.4 * n, 7.0))
+    for i, (p, m, occ) in enumerate(zip(positions, r["ov_maps"], r["ov_occupancy"])):
+        ax = fig.add_subplot(2, n, i + 1, projection="polar")
+        n_d, n_a = m.shape
+        theta = np.linspace(0, 2 * np.pi, n_a + 1)
+        rad = np.arange(n_d + 1) * DIST_BIN_CM
+        shown = np.where(occ >= MIN_OCCUPANCY_S, m, np.nan)
+        mesh = ax.pcolormesh(theta, rad, shown, cmap="viridis", shading="flat")
+        ax.set_title(f"{identity} {p}", fontsize=9)
+        ax.set_xticks(np.deg2rad([0, 90, 180, 270]))
+        ax.set_xticklabels(["0", "90", "180", "270"], fontsize=7)
+        ax.yaxis.set_major_locator(plt.MaxNLocator(3))   # distance rings (cm)
+        ax.set_rlabel_position(67.5)
+        ax.tick_params(axis="y", labelsize=6)
+        fig.colorbar(mesh, ax=ax, fraction=0.04, pad=0.1).ax.tick_params(labelsize=6)
+    for i, (p, m, obj) in enumerate(zip(positions, r["place_maps"], r["object_xy"])):
+        ax = fig.add_subplot(2, n, n + i + 1)
+        (cx, cy), rad = r["arena_centre"], r["arena_radius"]
+        extent = (cx - rad, cx - rad + m.shape[1] * PLACE_BIN_CM, cy - rad, cy - rad + m.shape[0] * PLACE_BIN_CM)
+        im = ax.imshow(m, origin="lower", extent=extent, cmap="viridis")
+        ax.add_patch(plt.Circle((cx, cy), rad, fill=False, color=FG, lw=1))
+        ax.plot(*obj, marker="x", color="#d95926", ms=9, mew=2)
+        ax.set_aspect("equal")
+        ax.set_title(f"{identity} {p} (Hz)", fontsize=9)
+        ax.tick_params(labelsize=6)
+        fig.colorbar(im, ax=ax, fraction=0.04).ax.tick_params(labelsize=6)
+    flags = ", ".join(f"{name} {'yes' if r.get(col) else 'no'}" for name, col in
+                      (("OV score", "ov_cell_score"), ("Bayes paper", "ov_cell_bayes_paper"),
+                       ("Bayes corrected", "ov_cell_bayes_corrected")))
+    fig.suptitle(f"{experiment} · {r['electrode_group']} unit {r['global_unit']} (uid {uid})\n"
+                 f"OV score {r['ov_score']:.2f} (99th pct of shifts {r['ov_threshold']:.2f}, p {r['p_ov']:.3f}), "
+                 f"place r {r['place_r']:.2f} · {flags}", fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
+def plot_bayes_fields(ovd, identity, uid, variant="corrected", fields=None):
+    """Posterior of the field location per position (prior at that position's object) and in the empty arena
+    (prior at the first position's object), recomputed from the data cache (load_ov_data), as log10 of its ratio
+    to the peak (the posterior is very peaked; down to -LOG_POSTERIOR_RANGE). Circles = fields found;
+    filled = new; star = confirmed (from `fields`, the ov_cells fields table, if given); dashed circles = the ROIs a
+    confirmed field's vector gives in the other positions; x = object."""
+    epochs = unit_epochs(ovd, identity, uid)
+    positions = [p for p in POSITIONS if p in epochs]
+    if not positions:
+        raise ValueError(f"uid {uid} has no {identity} epoch with >= {MIN_SPIKES} spikes")
+    xx, yy = bfi.bayesian_field_grid(epochs[positions[0]].ctx, bin_size=FIELD_BIN_CM)
+    (cx, cy), rad = ovd.arena_centre, ovd.arena_radius
+    in_arena = np.hypot(xx - cx, yy - cy) <= rad
+    shown = [*positions, *([EMPTY] if EMPTY in epochs and len(epochs[EMPTY].spikes) else [])]
+    lik = _likelihoods(epochs, shown, xx, yy)
+    f = None
+    if fields is not None:
+        f = fields[(fields["experiment"] == ovd.experiment) & (fields["identity"] == identity) &
+                   (fields["uid"] == uid) & (fields["variant"] == variant)]
+    fig, axes = plt.subplots(1, len(shown), figsize=(3.6 * len(shown), 3.8), squeeze=False)
+    extent = (xx[0, 0] - FIELD_BIN_CM / 2, xx[0, -1] + FIELD_BIN_CM / 2, yy[0, 0] - FIELD_BIN_CM / 2,
+              yy[-1, 0] + FIELD_BIN_CM / 2)
+    for ax, p in zip(axes[0], shown):
+        obj = epochs[p].object_xy if p != EMPTY else epochs[positions[0]].object_xy
+        post = _posterior(lik[p], variant, xx, yy, obj, in_arena)
+        with np.errstate(divide="ignore"):
+            shown_post = np.log10(post / post.max()) if post.max() > 0 else np.full(post.shape, np.nan)
+        im = ax.imshow(np.where(in_arena, shown_post, np.nan), origin="lower", extent=extent, cmap="magma",
+                       vmin=-LOG_POSTERIOR_RANGE, vmax=0)
+        fig.colorbar(im, ax=ax, fraction=0.04).ax.tick_params(labelsize=6)
+        ax.add_patch(plt.Circle((cx, cy), rad, fill=False, color=FG, lw=1))
+        ax.plot(*obj, marker="x", color=FG if p == EMPTY else "#d95926", ms=9, mew=2)
+        if f is not None and p != EMPTY:
+            here = f[f["position"] == p]
+            for row in here.itertuples():
+                ax.plot(row.field_x, row.field_y, marker="*" if row.confirmed else "o", ms=11 if row.confirmed else 6,
+                        mfc=FG if (row.new or row.confirmed) else "none", mec=FG, ls="")
+            for row in f[f["confirmed"] & (f["position"] != p)].itertuples():
+                c = epochs[p].object_xy + np.array([row.vector_x, row.vector_y])
+                ax.add_patch(plt.Circle(c, ROI_RADIUS_CM, fill=False, color=FG, lw=1, ls="--"))
+        ax.set_title(f"{identity} {p}" if p != EMPTY else "empty arena", fontsize=9)
+        ax.set_aspect("equal")
+        ax.tick_params(labelsize=6)
+    fig.suptitle(f"{ovd.experiment} · uid {uid} · Bayesian field posterior ({variant})", fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
+def plot_ov_summary(units):
+    """Per identity: OV cells by each criterion (OV score; Bayesian paper / corrected; OV score and Bayesian
+    corrected) and, if compare_with_hd was applied, how many of them are HD cells in that identity's
+    configurations. n tested in each panel title."""
+    criteria = {"OV score": units["ov_cell_score"].eq(True),
+                "Bayes\npaper": units.get("ov_cell_bayes_paper", pd.Series(False, index=units.index)).eq(True),
+                "Bayes\ncorrected": units.get("ov_cell_bayes_corrected", pd.Series(False, index=units.index)).eq(True)}
+    criteria["OV score &\nBayes corr."] = criteria["OV score"] & criteria["Bayes\ncorrected"]
+    hd_col = units["hd_cell_identity"].eq(True) if "hd_cell_identity" in units else None
+    identities = [i for i in IDENTITIES if i in set(units["identity"])]
+    fig, axes = plt.subplots(1, len(identities), figsize=(4.8 * len(identities), 4.2), squeeze=False, sharey=True)
+    x = np.arange(len(criteria))
+    for ax, identity in zip(axes[0], identities):
+        mine = units["identity"].eq(identity) & units["tested"].eq(True)
+        counts = [int((c & mine).sum()) for c in criteria.values()]
+        ax.bar(x - 0.18 if hd_col is not None else x, counts, width=0.34 if hd_col is not None else 0.6,
+               color=SUMMARY_COLOURS[0], label="OV cells")
+        for xi, c in zip(x, counts):
+            ax.text(xi - 0.18 if hd_col is not None else xi, c, str(c), ha="center", va="bottom", fontsize=8, color=FG)
+        if hd_col is not None:
+            both = [int((c & mine & hd_col).sum()) for c in criteria.values()]
+            ax.bar(x + 0.18, both, width=0.34, color=SUMMARY_COLOURS[1], label="of which HD cells")
+            for xi, c in zip(x, both):
+                ax.text(xi + 0.18, c, str(c), ha="center", va="bottom", fontsize=8, color=FG)
+        ax.set_xticks(x, list(criteria), fontsize=8)
+        ax.set_title(f"{identity}: {int(mine.sum())} unit-experiments tested", fontsize=9)
+    axes[0, 0].set_ylabel("units")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=2, frameon=False, fontsize=8)
+    fig.tight_layout(rect=(0, 0, 1, 0.9))
+    return fig

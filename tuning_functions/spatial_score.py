@@ -115,7 +115,8 @@ class SpatialBins:
 
 @dataclass
 class SpatialContext:
-    """Position-dependent data shared by rate-map calculations."""
+    """Position-dependent data shared by rate-map calculations. pos_t = the frame times (s) the positions belong to;
+    heading_deg = optional per-frame head direction (rad, 0..2pi), used by ov_score for egocentric bearing."""
 
     bins: SpatialBins
     position_bin_ix: np.ndarray
@@ -123,6 +124,8 @@ class SpatialContext:
     occupancy_map: np.ndarray
     smoothed_x: np.ndarray
     smoothed_y: np.ndarray
+    pos_t: Optional[np.ndarray] = None
+    heading_deg: Optional[np.ndarray] = None
 
 
 def prepare_spatial_context(
@@ -132,10 +135,15 @@ def prepare_spatial_context(
     bin_size: float,
     x_range: Optional[tuple[float, float]] = None,
     y_range: Optional[tuple[float, float]] = None,
-    position_smooth_window: int = 35,
+    position_smooth_window: Optional[int] = 35,
+    heading_deg: Optional[np.ndarray] = None,
 ) -> SpatialContext:
-    """Precompute position-dependent data reused across cells and shuffles."""
-    smoothed_x, smoothed_y = smooth_position(pos_x, pos_y, position_smooth_window)
+    """Precompute position-dependent data reused across cells and shuffles. position_smooth_window=None uses the
+    positions as given (e.g. already smoothed, or frames joined across gaps that must not be smoothed over)."""
+    if position_smooth_window is None:
+        smoothed_x, smoothed_y = np.asarray(pos_x, dtype=float), np.asarray(pos_y, dtype=float)
+    else:
+        smoothed_x, smoothed_y = smooth_position(pos_x, pos_y, position_smooth_window)
     bins = make_spatial_bins(smoothed_x, smoothed_y, bin_size, x_range, y_range)
     ix, iy = assign_bin_indices(smoothed_x, smoothed_y, bins)
 
@@ -144,7 +152,8 @@ def prepare_spatial_context(
     dt = np.append(dt, dt[-1] if len(dt) else 0.0)
     occupancy_map = compute_occupancy_map(ix, iy, bins, dt)
 
-    return SpatialContext(bins, ix, iy, occupancy_map, smoothed_x, smoothed_y)
+    return SpatialContext(bins, ix, iy, occupancy_map, smoothed_x, smoothed_y, pos_t=frame_times,
+                          heading_deg=heading_deg)
  
  
 def make_spatial_bins(

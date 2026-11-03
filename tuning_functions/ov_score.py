@@ -60,7 +60,8 @@ from typing import Optional, Sequence, Hashable, Mapping, Any
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
-from spatial_score import match_spikes_to_position, SpatialContext, ShuffleResult
+from tuning_functions.spatial_score import (match_spikes_to_position, SpatialContext, ShuffleResult,
+                                            circular_shift_spike_times)
 
 # --------------------------------------------------------------------------
 # 1. Computing distance and bearing to the landmark
@@ -73,36 +74,39 @@ def compute_distance_bearing(
     obj_y: float,
     heading_deg: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Distance and bearing from the animal to an object at each timestep.
- 
+    """Distance and bearing of the animal from an object at each timestep.
+
+    The bearing is the direction of the vector object -> animal, so a map bin (distance, bearing) is the place
+    object + distance * (cos, sin)(bearing): the same convention as a Bayesian field's vector (field - object).
+
     Parameters
     ----------
     pos_x, pos_y : smoothed positional coordinates.
     obj_x, obj_y : object location (scalar; the object is fixed within an epoch).
     heading_deg : optional per-sample animal heading (rads, 0-2*pi). If
-        given, the returned angle is the *egocentric* bearing to the object
-        (direction relative to the animal's own facing direction) rather
+        given, the returned angle is the *egocentric* bearing of the object
+        (direction animal -> object relative to the animal's own facing direction) rather
         than the allocentric (room-referenced) bearing.
- 
+
     Returns
     -------
     distance : 1D array, same units as pos_x/pos_y.
-    bearing_deg : 1D array in [0, 2*pi).
+    bearing_deg : 1D array in [0, 2*pi): allocentric (object -> animal), or egocentric if heading_deg is given.
     """
     pos_x = np.asarray(pos_x, dtype=float)
     pos_y = np.asarray(pos_y, dtype=float)
- 
-    dx = obj_x - pos_x
-    dy = obj_y - pos_y
+
+    dx = pos_x - obj_x
+    dy = pos_y - obj_y
     distance = np.hypot(dx, dy)
     allocentric_bearing = (np.arctan2(dy, dx)) % (2 * np.pi)
- 
+
     if heading_deg is None:
         return distance, allocentric_bearing
- 
+
     heading_deg = np.asarray(heading_deg, dtype=float)
-    egocentric_bearing = (allocentric_bearing - heading_deg) % (2 * np.pi)
-    return distance, allocentric_bearing, egocentric_bearing
+    egocentric_bearing = (allocentric_bearing + np.pi - heading_deg) % (2 * np.pi)   # animal -> object vs heading
+    return distance, egocentric_bearing
 
 # --------------------------------------------------------------------------
 # 2. Polar data (distance x angle) binning
@@ -135,7 +139,8 @@ def make_polar_bins(
     Angle bins are `angle_bin_rad`-wide and tile the full circle [0, 2*pi).
     2*pi must be evenly divisible by `angle_bin_rad`.
     """
-    if 2 * np.pi % angle_bin_rad != 0:
+    n_angle = 2 * np.pi / angle_bin_rad
+    if not np.isclose(n_angle, round(n_angle)):   # 2*pi % (pi/18) is not exactly 0 in floating point
         raise ValueError("angle_bin_rad must evenly divide 2*pi")
  
     if max_distance is None:
@@ -530,7 +535,7 @@ def compute_ov_score_for_multiple_cells(
         prepare_ov_position(
             ctx, ox, oy,
             bin_size=bin_size,
-            angle_bin_deg=angle_bin_deg,
+            angle_bin_rad=np.deg2rad(angle_bin_deg),
             heading_deg=hd,
             max_distance=max_distance,
         )

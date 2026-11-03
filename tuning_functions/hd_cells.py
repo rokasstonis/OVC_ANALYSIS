@@ -170,7 +170,7 @@ def load_session(experiment, periods="all", labels=LABELS, db=None, verbose=True
     """Head direction, spikes, unit IDs and coverage for the selected periods (load every period you will analyse).
 
     Returns a namespace: experiment, ref (time 0 of the pynapple seconds), periods, loaded_ep, frames (t, hd rad,
-    speed, valid), dt, fs, hd (Tsd of valid frames, rad 0..2pi), spikes (TsGroup keyed by uid), units (indexed by
+    speed, valid, x / y = head position in cm), dt, fs, hd (Tsd of valid frames, rad 0..2pi), spikes (TsGroup keyed by uid), units (indexed by
     uid), unit_blocks (one row per unit and block), coverage {uid: IntervalSet}, ephys_ep, labels."""
     db = _db(db)
     exp = {"experiment_name": experiment}
@@ -183,8 +183,10 @@ def load_session(experiment, periods="all", labels=LABELS, db=None, verbose=True
     for a, b in zip(starts, ends):
         k = kinematics_between(db, experiment, a, b)
         if k is not None:
+            head = k["head_position"].transpose("time", "space").values   # cm, arena frame (ear midpoint)
             parts.append(pd.DataFrame({"t": to_seconds(k["time"].values, ref), "hd": k["head_direction"].values,
-                                       "conf": k["head_direction_confidence"].values, "speed": k["speed"].values}))
+                                       "conf": k["head_direction_confidence"].values, "speed": k["speed"].values,
+                                       "x": head[:, 0], "y": head[:, 1]}))
     if not parts:
         raise ValueError(f"No Kinematics for {experiment} in {_describe(table)}")
     frames = pd.concat(parts).drop_duplicates("t").sort_values("t").reset_index(drop=True)
