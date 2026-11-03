@@ -31,6 +31,15 @@ Strategy 2  Bayesian fields (baysian_field_inference.py) + confirmatory tests (c
          (p < ROI_ALPHA, with >= ROI_MIN_S in it and its centre in the arena). Confirmed = significant in every
          testable Q (at least one); ov_cell_bayes_<variant> = any confirmed field. place_rate_<Q> = the rate at the
          field's old room location in Q (high for a place field, not for an OV field).
+Novelty  ov_score_novelty / add_ov_score_novelty, for the OV-score cells: the field (peak of the object-centred map)
+         placed at object_P + vector in each position must have no field there in the empty arena (circle vs circular
+         shifts, p >= ROI_ALPHA) and fire > FOLLOW_RATIO x the empty-arena rate there with the object present;
+         ov_cell_novel = OV-score cell novel in every testable position. Needs the data cache (empty-arena spikes).
+Follows  add_follow_flags (applied by ov_cells): a confirmed field follows the object if, in every other position Q
+         where it was tested and the two circles don't overlap (objects >= 2 ROI_RADIUS_CM apart), the rate at
+         object_Q + vector is > FOLLOW_RATIO x the rate at the field's old room location (place_rate_<Q>). Confirmation
+         alone also passes cells that fire more wherever the object is but just as much where it was;
+         ov_cell_bayes_follow_<variant> = any field confirmed and following.
 """
 
 import hashlib
@@ -76,6 +85,7 @@ NEW_FIELD_CM = 2.0
 ROI_RADIUS_CM = 15.0
 ROI_MIN_S = 10.0
 ROI_ALPHA = 0.01
+FOLLOW_RATIO = 1.5         # follows the object: rate at object + vector > this x the rate at the field's old location
 VARIANTS = ("paper", "corrected")
 DATA_VERSION = 1
 CACHE_DIR = Path(__file__).resolve().parents[1] / "results" / "ov_cells"
@@ -397,13 +407,50 @@ def ov_analysis(experiment, identities=IDENTITIES, min_speed=None, labels=hd.LAB
     return cache["units"], cache["fields"]
 
 
-def ov_cells(experiments, **kwargs):
-    """ov_analysis for several experiments, concatenated: (units, fields)."""
+def ov_cells(experiments, follow_ratio=FOLLOW_RATIO, **kwargs):
+    """ov_analysis for several experiments, concatenated, with add_follow_flags applied: (units, fields)."""
     experiments = [experiments] if isinstance(experiments, str) else list(experiments)
     out = [ov_analysis(exp, **kwargs) for exp in experiments]
     keep = lambda frames: [d for d in frames if len(d)] or [pd.DataFrame()]
-    return (pd.concat(keep([u for u, _ in out]), ignore_index=True),
-            pd.concat(keep([f for _, f in out]), ignore_index=True))
+    units = pd.concat(keep([u for u, _ in out]), ignore_index=True)
+    fields = pd.concat(keep([f for _, f in out]), ignore_index=True)
+    return add_follow_flags(units, fields, follow_ratio) if len(units) and len(fields) else (units, fields)
+
+
+def add_follow_flags(units, fields, ratio=FOLLOW_RATIO):
+    """Does each Bayesian field follow the object? (units, fields) with, per field, n_follow_tested (other positions
+    compared) and follows_object (True / False / NA if none could be compared): in every other position Q with a
+    testable ROI (roi_p_<Q> not NaN), objects at least 2 * ROI_RADIUS_CM apart (else the circle at object_Q + vector
+    and the one at the old location overlap) and a sampled old location, the rate at object_Q + vector
+    (roi_rate_<Q>) > ratio x the rate at the field's old room location (place_rate_<Q>). Per unit and variant:
+    n_follow_<variant> (fields confirmed and following) and ov_cell_bayes_follow_<variant> (any). Works on cached
+    results; nothing is recomputed."""
+    objects = {}
+    for r in units[units["tested"].eq(True)].itertuples():
+        for p, xy in zip(r.positions.split(","), r.object_xy):
+            objects[(r.experiment, r.identity, r.uid, p)] = np.asarray(xy, dtype=float)
+    n_tested, follows = [], []
+    for r in fields.to_dict("records"):
+        key = (r["experiment"], r["identity"], r["uid"])
+        obj_p = objects.get((*key, r["position"]))
+        checks = []
+        for q in POSITIONS:
+            obj_q = objects.get((*key, q))
+            if (q == r["position"] or obj_p is None or obj_q is None or pd.isna(r.get(f"roi_p_{q}", np.nan))
+                    or pd.isna(r.get(f"place_rate_{q}", np.nan)) or np.hypot(*(obj_q - obj_p)) < 2 * ROI_RADIUS_CM):
+                continue
+            checks.append(r[f"roi_rate_{q}"] > ratio * r[f"place_rate_{q}"])
+        n_tested.append(len(checks))
+        follows.append(all(checks) if checks else None)
+    fields = fields.assign(n_follow_tested=n_tested, follows_object=pd.array(follows, dtype="boolean"))
+    good = fields[fields["confirmed"].eq(True) & fields["follows_object"].fillna(False).astype(bool)]
+    counts = good.groupby(["experiment", "identity", "uid", "variant"]).size()
+    keys = list(zip(units["experiment"], units["identity"], units["uid"]))
+    units = units.copy()
+    for v in VARIANTS:
+        units[f"n_follow_{v}"] = [int(counts.get((*k, v), 0)) for k in keys]
+        units[f"ov_cell_bayes_follow_{v}"] = units[f"n_follow_{v}"].gt(0) & units["tested"].eq(True)
+    return units, fields
 
 
 def ov_field_peaks(units):
@@ -435,6 +482,153 @@ def ov_field_peaks(units):
         for p, m in zip(r.positions.split(","), maps):
             values[f"peak_distance_cm_{p}"][i], values[f"peak_bearing_deg_{p}"][i], _ = peak(m)
     return out.assign(**values)
+
+
+def bearing_curves(units, max_distance_cm=None, min_distance_cm=None):
+    """Firing rate vs allocentric bearing (object -> animal, 0 = arena +x, counter-clockwise) of each tested unit,
+    from its stored OV maps (no recompute): per position, the rates of the distance bins between min_distance_cm
+    and max_distance_cm (default all; e.g. min 10 cm leaves out the head at / in the shelter, where the bearing
+    is barely defined) weighted by the time in each, bearing bins with < MIN_OCCUPANCY_S left empty; then the mean
+    over positions. Returns units with bearing_curve (Hz per ANGLE_BIN_DEG bin, centred on -180 + half a bin ..
+    180), preferred_bearing_deg (the curve's peak, -180..180) and bearing_modulation ((max - min) / mean of the
+    curve). The maps are smoothed (OV_SMOOTH_BINS), so the curves are too."""
+    curves, preferred, modulation = [], [], []
+    for r in units.itertuples():
+        maps = getattr(r, "ov_maps", None)
+        if not getattr(r, "tested", False) or not isinstance(maps, list):
+            curves.append(None)
+            preferred.append(np.nan)
+            modulation.append(np.nan)
+            continue
+        maps, occ = np.stack(maps).astype(float), np.stack(r.ov_occupancy).astype(float)
+        n_dist, n_angle = maps.shape[1:]
+        lower, upper = np.arange(n_dist) * DIST_BIN_CM, (np.arange(n_dist) + 1) * DIST_BIN_CM
+        keep = (lower >= (min_distance_cm or 0)) & (upper <= (max_distance_cm or np.inf))
+        maps, occ = maps[:, keep], occ[:, keep]
+        time = occ.sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            per_position = np.where(time >= MIN_OCCUPANCY_S, (maps * occ).sum(axis=1) / time, np.nan)
+        n_sampled = np.isfinite(per_position).sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):   # mean over the positions where the bin was sampled
+            mean = np.where(n_sampled > 0, np.nansum(per_position, axis=0) / n_sampled, np.nan)
+        curve = np.roll(mean, -n_angle // 2)   # bins from -180 to 180
+        ok = np.isfinite(curve).any()
+        curves.append(curve)
+        preferred.append(-180 + (np.nanargmax(curve) + 0.5) * 360 / n_angle if ok else np.nan)
+        modulation.append((np.nanmax(curve) - np.nanmin(curve)) / np.nanmean(curve) if ok else np.nan)
+    return units.assign(bearing_curve=curves, preferred_bearing_deg=preferred, bearing_modulation=modulation)
+
+
+def plot_bearing_ranked(units, criterion="ov_cell_score", max_distance_cm=None, min_distance_cm=None,
+                        normalise="minmax"):
+    """Units passing `criterion` (a column of units, e.g. "ov_cell_score" or "ov_cell_bayes_follow_corrected"), one
+    row each, ranked by preferred bearing; x = allocentric bearing of the animal from the object (-180..180, 0 =
+    arena +x, counter-clockwise); colour = firing rate per unit, normalise "minmax" ((rate - min) / (max - min): the
+    tuning shape, however weak) or "peak" (rate / max: also shows how deep the tuning is); empty = unsampled
+    (bearing_curves, with the distance limits). One panel per identity; units from different experiments are pooled
+    (a unit appears once per experiment)."""
+    units = bearing_curves(units, max_distance_cm, min_distance_cm)
+    chosen = units[units["tested"].eq(True) & units[criterion].eq(True) & units["bearing_curve"].notna()]
+    identities = [i for i in IDENTITIES if i in set(units["identity"])]
+    fig, axes = plt.subplots(1, len(identities), figsize=(4.6 * len(identities), 5.2), squeeze=False)
+    for ax, identity in zip(axes[0], identities):
+        mine = chosen[chosen["identity"] == identity].sort_values("preferred_bearing_deg")
+        ax.set_title(f"{identity}: {len(mine)} units ({criterion})", fontsize=9)
+        ax.set_xlabel("bearing of the animal from the object (°)")
+        if not len(mine):
+            ax.text(0.5, 0.5, "no units", ha="center", va="center", color=FG, transform=ax.transAxes)
+            continue
+        rows = np.stack(mine["bearing_curve"].to_numpy())
+        top, bottom = np.nanmax(rows, axis=1, keepdims=True), np.nanmin(rows, axis=1, keepdims=True)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            rows = (rows - bottom) / (top - bottom) if normalise == "minmax" else rows / top
+        im = ax.imshow(rows, aspect="auto", cmap="viridis", vmin=0, vmax=1, interpolation="nearest",
+                       extent=(-180, 180, len(mine) + 0.5, 0.5))
+        ax.set_xticks([-180, -90, 0, 90, 180])
+        ax.set_ylabel("unit rank (by preferred bearing)")
+        label = "rate, min–max per unit" if normalise == "minmax" else "rate / unit peak"
+        fig.colorbar(im, ax=ax, fraction=0.04).set_label(label, fontsize=8)
+    lo = f"{min_distance_cm:g}" if min_distance_cm else "0"
+    distance = "all distances" if not (min_distance_cm or max_distance_cm) else \
+        f"distance {lo}–{max_distance_cm:g} cm" if max_distance_cm else f"distance ≥ {lo} cm"
+    fig.suptitle(f"Firing vs bearing from the object (allocentric, 0 = arena +x, CCW; {distance}; mean over "
+                 f"positions)", fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
+def ov_score_novelty(units, ovd, criterion="ov_cell_score", ratio=FOLLOW_RATIO, n_shuffles=N_SHUFFLES, seed=0):
+    """Field novelty for the map-defined OV fields of ovd.experiment's units passing `criterion`: the OV field =
+    peak of the unit's object-centred map (ov_field_peaks), placed in the room at object_P + vector for each position
+    P. In the empty arena, the ROI_RADIUS_CM circle at that spot is tested against circular shifts of the empty-arena
+    spike train (roi_shuffle_test): a field already there without the object = p_empty < ROI_ALPHA. Novel in P = no
+    empty-arena field there and the rate with the object > ratio x the empty-arena rate; NA if the spot is outside the
+    arena or had < ROI_MIN_S in the empty arena. Needs the empty-arena spikes: ovd = load_ov_data(experiment, ...).
+    Returns (per_position, per_unit): one row per unit x position (field_x / field_y, rate_object, rate_empty,
+    p_empty, time_empty, novel) and one per unit (novel_all = novel in every testable position, novel_any,
+    n_novel_tested)."""
+    units = ov_field_peaks(units[units["experiment"] == ovd.experiment])
+    chosen = units[units["tested"].eq(True) & units[criterion].eq(True) & units["peak_distance_cm"].notna()]
+    rows = []
+    for r in chosen.itertuples():
+        epochs = unit_epochs(ovd, r.identity, r.uid)
+        empty = epochs.get(EMPTY)
+        theta = np.deg2rad(r.peak_bearing_deg)
+        vector = r.peak_distance_cm * np.array([np.cos(theta), np.sin(theta)])
+        rng = np.random.default_rng([seed, int(r.uid)])
+        for p in r.positions.split(","):
+            if p not in epochs:
+                continue
+            spot = epochs[p].object_xy + vector
+            base = {"experiment": r.experiment, "identity": r.identity, "uid": r.uid, "position": p,
+                    "peak_distance_cm": r.peak_distance_cm, "peak_bearing_deg": r.peak_bearing_deg,
+                    "field_x": spot[0], "field_y": spot[1],
+                    "rate_object": ct.compute_roi_firing_rate(epochs[p].spikes, epochs[p].ctx, *spot,
+                                                              ROI_RADIUS_CM)["rate_hz"]}
+            inside = np.hypot(*(spot - ovd.arena_centre)) <= ovd.arena_radius
+            if empty is None or not inside or empty.time_s <= 2 * MIN_SHIFT_S:
+                rows.append({**base, "rate_empty": np.nan, "p_empty": np.nan, "time_empty": 0.0, "novel": pd.NA})
+                continue
+            test = ct.roi_shuffle_test(empty.spikes, empty.ctx, *spot, radius=ROI_RADIUS_CM, n_shuffles=n_shuffles,
+                                       min_shift_s=MIN_SHIFT_S, percentile=PERCENTILE, rng=rng)
+            testable = test["time_s"] >= ROI_MIN_S and np.isfinite(test["p"])
+            novel = (test["p"] >= ROI_ALPHA and base["rate_object"] > ratio * test["rate_hz"]) if testable else pd.NA
+            rows.append({**base, "rate_empty": test["rate_hz"], "p_empty": test["p"], "time_empty": test["time_s"],
+                         "novel": novel})
+    per_position = pd.DataFrame(rows)
+    if not len(per_position):
+        return per_position, pd.DataFrame()
+    per_position["novel"] = per_position["novel"].astype("boolean")
+    g = per_position.groupby(["experiment", "identity", "uid"])["novel"]
+    per_unit = pd.DataFrame({"n_novel_tested": g.count(),
+                             "novel_all": g.apply(lambda s: bool(s.dropna().all()) if s.notna().any() else pd.NA),
+                             "novel_any": g.apply(lambda s: bool(s.dropna().any()) if s.notna().any() else pd.NA)})
+    per_unit[["novel_all", "novel_any"]] = per_unit[["novel_all", "novel_any"]].astype("boolean")
+    return per_position, per_unit.reset_index()
+
+
+def add_ov_score_novelty(units, experiments, min_speed=None, labels=hd.LABELS, cache_dir=CACHE_DIR, db=None,
+                         **kwargs):
+    """ov_score_novelty for every experiment (one data cache loaded at a time; load_ov_data fetches it if it isn't
+    cached), merged into units: n_novel_tested, novel_all, novel_any (NA for units not checked) and ov_cell_novel
+    (OV-score cell with a novel field in every testable position). Returns (units, per_position)."""
+    experiments = [experiments] if isinstance(experiments, str) else list(experiments)
+    per_position, per_unit = [], []
+    for exp in experiments:
+        ovd = load_ov_data(exp, min_speed, labels, cache_dir, db, verbose=False)
+        a, b = ov_score_novelty(units, ovd, **kwargs)
+        per_position.append(a)
+        per_unit.append(b)
+        del ovd
+    keep = lambda frames: [d for d in frames if len(d)] or [pd.DataFrame()]
+    per_position, per_unit = pd.concat(keep(per_position), ignore_index=True), pd.concat(keep(per_unit), ignore_index=True)
+    cols = ["n_novel_tested", "novel_all", "novel_any", "ov_cell_novel"]
+    units = units.drop(columns=cols, errors="ignore")
+    if len(per_unit):
+        units = units.merge(per_unit, on=["experiment", "identity", "uid"], how="left")
+        units["ov_cell_novel"] = (units["ov_cell_score"].eq(True)
+                                  & units["novel_all"].astype("boolean").fillna(False).astype(bool))
+    return units, per_position
 
 
 def compare_with_hd(units, hd_tuning, is_hd):
@@ -527,8 +721,9 @@ def plot_bayes_fields(ovd, identity, uid, variant="corrected", fields=None):
     """Posterior of the field location per position (prior at that position's object) and in the empty arena
     (prior at the first position's object), recomputed from the data cache (load_ov_data), as log10 of its ratio
     to the peak (the posterior is very peaked; down to -LOG_POSTERIOR_RANGE). Circles = fields found;
-    filled = new; star = confirmed (from `fields`, the ov_cells fields table, if given); dashed circles = the ROIs a
-    confirmed field's vector gives in the other positions; x = object."""
+    filled = new; star = confirmed (from `fields`, the ov_cells fields table, if given), filled if it also follows
+    the object (add_follow_flags), hollow if not; dashed circles = the ROIs a confirmed field's vector gives in the
+    other positions; x = object."""
     epochs = unit_epochs(ovd, identity, uid)
     positions = [p for p in POSITIONS if p in epochs]
     if not positions:
@@ -558,8 +753,11 @@ def plot_bayes_fields(ovd, identity, uid, variant="corrected", fields=None):
         if f is not None and p != EMPTY:
             here = f[f["position"] == p]
             for row in here.itertuples():
+                follows = getattr(row, "follows_object", True)
+                follows = False if pd.isna(follows) else bool(follows)
+                filled = (row.confirmed and follows) if row.confirmed else bool(row.new)
                 ax.plot(row.field_x, row.field_y, marker="*" if row.confirmed else "o", ms=11 if row.confirmed else 6,
-                        mfc=FG if (row.new or row.confirmed) else "none", mec=FG, ls="")
+                        mfc=FG if filled else "none", mec=FG, ls="")
             for row in f[f["confirmed"] & (f["position"] != p)].itertuples():
                 c = epochs[p].object_xy + np.array([row.vector_x, row.vector_y])
                 ax.add_patch(plt.Circle(c, ROI_RADIUS_CM, fill=False, color=FG, lw=1, ls="--"))
@@ -604,16 +802,24 @@ def plot_field_distances(units, fields=None, criterion="ov_cell_score", variant=
 
 
 def plot_ov_summary(units):
-    """Per identity: OV cells by each criterion (OV score; Bayesian paper / corrected; OV score and Bayesian
-    corrected) and, if compare_with_hd was applied, how many of them are HD cells in that identity's
+    """Per identity: OV cells by each criterion (OV score; OV score with a novel field, if add_ov_score_novelty was
+    applied; Bayesian paper / corrected; OV score and Bayesian corrected; Bayesian corrected with a field that
+    follows the object, if add_follow_flags was applied) and, if
+    compare_with_hd was applied, how many of them are HD cells in that identity's
     configurations. n tested in each panel title."""
-    criteria = {"OV score": units["ov_cell_score"].eq(True),
-                "Bayes\npaper": units.get("ov_cell_bayes_paper", pd.Series(False, index=units.index)).eq(True),
-                "Bayes\ncorrected": units.get("ov_cell_bayes_corrected", pd.Series(False, index=units.index)).eq(True)}
+    missing = pd.Series(False, index=units.index)
+    criteria = {"OV score": units["ov_cell_score"].eq(True)}
+    if "ov_cell_novel" in units:
+        criteria["OV score\n+ novel"] = units["ov_cell_novel"].eq(True)
+    criteria["Bayes\npaper"] = units.get("ov_cell_bayes_paper", missing).eq(True)
+    criteria["Bayes\ncorrected"] = units.get("ov_cell_bayes_corrected", missing).eq(True)
     criteria["OV score &\nBayes corr."] = criteria["OV score"] & criteria["Bayes\ncorrected"]
+    if "ov_cell_bayes_follow_corrected" in units:
+        criteria["Bayes corr.\n+ follows"] = units["ov_cell_bayes_follow_corrected"].eq(True)
     hd_col = units["hd_cell_identity"].eq(True) if "hd_cell_identity" in units else None
     identities = [i for i in IDENTITIES if i in set(units["identity"])]
-    fig, axes = plt.subplots(1, len(identities), figsize=(4.8 * len(identities), 4.2), squeeze=False, sharey=True)
+    fig, axes = plt.subplots(1, len(identities), figsize=(1.0 + 1.1 * len(criteria) * len(identities), 4.2),
+                             squeeze=False, sharey=True)
     x = np.arange(len(criteria))
     for ax, identity in zip(axes[0], identities):
         mine = units["identity"].eq(identity) & units["tested"].eq(True)
