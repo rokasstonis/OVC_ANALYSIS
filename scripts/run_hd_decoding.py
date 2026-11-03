@@ -29,6 +29,8 @@ def main():
     parser.add_argument("--no-mi", action="store_true", help="HD cells: don't require p_mi < ALPHA")
     parser.add_argument("--bin-s", type=float, default=dec.BIN_S, help="decoding bin (s)")
     parser.add_argument("--min-cells", type=int, default=dec.MIN_CELLS, help="fewer cells: not decoded")
+    parser.add_argument("--n-decode-shuffles", type=int, default=dec.N_DECODE_SHUFFLES,
+                        help="time-shifted decodes per part for the chance level")
     parser.add_argument("--cache-dir", type=Path, default=dec.CACHE_DIR, help="where the decoding results go")
     parser.add_argument("--tuning-cache-dir", type=Path, default=hd.CACHE_DIR, help="the transition_tuning cache")
     args = parser.parse_args()
@@ -39,7 +41,8 @@ def main():
     results = dec.transition_decoding(args.experiments, transitions, min_speed=args.min_speed,
                                       n_shuffles=args.n_shuffles, min_mvl=args.min_mvl,
                                       min_stability=args.min_stability, use_mi=not args.no_mi, bin_s=args.bin_s,
-                                      min_cells=args.min_cells, cache_dir=args.cache_dir,
+                                      min_cells=args.min_cells, n_decode_shuffles=args.n_decode_shuffles,
+                                      cache_dir=args.cache_dir,
                                       tuning_cache_dir=args.tuning_cache_dir, db=db)
     print(results.groupby(["light", "part", "status"]).size().to_string())
     print(f"done: {len(results)} rows in {args.cache_dir}")
