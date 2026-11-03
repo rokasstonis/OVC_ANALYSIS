@@ -305,20 +305,9 @@ def _window_intervals(windows, ref):
     return _intervals(to_seconds(starts, ref), to_seconds(ends, ref))
 
 
-def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_shuffles=N_SHUFFLES, alpha=ALPHA,
-              min_time_s=MIN_TIME_S, min_spikes=MIN_SPIKES, restrict=None, seed=0, verbose=True):
-    """Head-direction tuning and significance of every loaded unit over the selected periods (default: all loaded).
-
-    light "light" / "dark" keeps only that light condition (LightPeriod); min_speed (cm/s) drops slower frames;
-    restrict [(start, end), ...] (datetimes) keeps only that time of the periods.
-    Returns a namespace: summary (Series: hours of the epoch, with ephys, analysed; unit counts), units (one row
-    per unit with IDs, tracked_s, tracked_fraction, tracked_throughout, analysed_s, n_spikes, tested, excluded,
-    mean_rate_hz, mi_bits_per_spike, mi_bits_per_s, mi_null_q, p_mi, mvl, p_mvl, preferred_deg, peak_rate_hz,
-    stability_r, min_bin_s, occupancy_mvl, hd_cell), tuning_curves (xarray unit x head_direction, Hz, tested units),
-    occupancy_s {uid: s per bin}, null_mi {uid: array}, epoch, analysis_ep, periods.
-    Head-direction coverage (tested units, over the unit's own analysed time): min_bin_s = time facing the least
-    visited bin; occupancy_mvl = vector length of the time per direction (0 = every direction sampled equally,
-    1 = always one direction; a biased sampling can make state-dependent firing look tuned)."""
+def analysis_epoch(session, periods=None, light=None, min_speed=None, restrict=None):
+    """(periods table, epoch, analysis_ep) as hd_tuning uses them: epoch = the selected periods (default: all loaded)
+    ∩ restrict ∩ the light condition; analysis_ep = epoch ∩ valid head-direction frames at >= min_speed."""
     s = session
     table = s.periods if periods is None else select_periods(s.experiment, periods, s.db)
     epoch = _intervals(to_seconds(table["start"], s.ref), to_seconds(table["end"], s.ref))
@@ -335,7 +324,25 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
     mask = s.frames["valid"].values.copy()
     if min_speed is not None:
         mask &= s.frames["speed"].values >= min_speed
-    analysis_ep = epoch.intersect(_frame_intervals(s.frames["t"].values, mask, s.dt))
+    return table, epoch, epoch.intersect(_frame_intervals(s.frames["t"].values, mask, s.dt))
+
+
+def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_shuffles=N_SHUFFLES, alpha=ALPHA,
+              min_time_s=MIN_TIME_S, min_spikes=MIN_SPIKES, restrict=None, seed=0, verbose=True):
+    """Head-direction tuning and significance of every loaded unit over the selected periods (default: all loaded).
+
+    light "light" / "dark" keeps only that light condition (LightPeriod); min_speed (cm/s) drops slower frames;
+    restrict [(start, end), ...] (datetimes) keeps only that time of the periods.
+    Returns a namespace: summary (Series: hours of the epoch, with ephys, analysed; unit counts), units (one row
+    per unit with IDs, tracked_s, tracked_fraction, tracked_throughout, analysed_s, n_spikes, tested, excluded,
+    mean_rate_hz, mi_bits_per_spike, mi_bits_per_s, mi_null_q, p_mi, mvl, p_mvl, preferred_deg, peak_rate_hz,
+    stability_r, min_bin_s, occupancy_mvl, hd_cell), tuning_curves (xarray unit x head_direction, Hz, tested units),
+    occupancy_s {uid: s per bin}, null_mi {uid: array}, epoch, analysis_ep, periods.
+    Head-direction coverage (tested units, over the unit's own analysed time): min_bin_s = time facing the least
+    visited bin; occupancy_mvl = vector length of the time per direction (0 = every direction sampled equally,
+    1 = always one direction; a biased sampling can make state-dependent firing look tuned)."""
+    s = session
+    table, epoch, analysis_ep = analysis_epoch(s, periods, light, min_speed, restrict)
     edges = np.linspace(0, 2 * np.pi, bins + 1)
     centres = (edges[:-1] + edges[1:]) / 2
     epoch_s = epoch.tot_length()
