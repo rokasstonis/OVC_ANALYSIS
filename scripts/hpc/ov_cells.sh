@@ -3,10 +3,12 @@
 # ov_cells.sh — SWC HPC (SLURM) job array: object-vector cells (OV score and
 # Bayesian fields, scripts/run_ov_cells.py), one task per experiment.
 #
-# Copy results/ov_cells/<experiment>__<hash>.pkl (the results, not the
-# __data__ files) back to the laptop's OVC_ANALYSIS and the notebook loads
-# them from its cache (same settings -> same file names). The __data__ files
-# (frames and spikes) are only needed for ov_cells.plot_bayes_fields.
+# Copy results/ov_cells/<experiment>__<hash>.pkl and __fieldhd__<hash>.pkl (the
+# results, not the __data__ files) back to the laptop's OVC_ANALYSIS and the
+# notebook loads them from its cache (same settings -> same file names). The
+# __data__ files (frames, head direction and spikes) are only needed for
+# ov_cells.plot_bayes_fields, the empty-arena maps of older results and
+# ov_cells.add_ov_score_novelty.
 #
 # Usage (from the repo root on hpc-gw2):
 #   mkdir -p slurm_output && sbatch scripts/hpc/ov_cells.sh

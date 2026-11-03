@@ -147,16 +147,21 @@ def _extract(sess, period, min_speed):
         if cov.tot_length() > 0:
             spikes[int(uid)] = sess.spikes[uid].restrict(cov).index.values
             coverage[int(uid)] = (np.asarray(cov.start), np.asarray(cov.end))
+    head = np.where(f["valid"].values, f["hd"].values, np.nan)   # rad 0..2pi, NaN where the ear axis is unreliable
     return {"identity": period["identity"], "position": period["position"], "landmark": period["landmark"],
             "instance": int(period["instance"]), "object_xy": period["object_xy"], "dt": float(sess.dt),
-            "t": t[sel], "x": f["x"].values[sel], "y": f["y"].values[sel], "spikes": spikes, "coverage": coverage}
+            "t": t[sel], "x": f["x"].values[sel], "y": f["y"].values[sel], "hd": head[sel], "spikes": spikes,
+            "coverage": coverage}
 
 
-def load_ov_data(experiment, min_speed=None, labels=hd.LABELS, cache_dir=CACHE_DIR, db=None, verbose=True):
+def load_ov_data(experiment, min_speed=None, labels=hd.LABELS, cache_dir=CACHE_DIR, db=None, verbose=True,
+                 head_direction=True):
     """Frames and spikes of every analysed period of an experiment (epoch_periods), fetched one period at a time
     with hd_cells.load_session and cached in cache_dir/<experiment>__data__<hash>.pkl as each period is done (the
-    slow part; run on the HPC). Returns a namespace: experiment, periods (epoch_periods), data {(landmark,
-    instance): frames / spikes / coverage}, units (uid + IDs), arena_centre, arena_radius."""
+    slow part; run on the HPC). Periods cached before head direction was stored are fetched again unless
+    head_direction=False (enough for everything but ov_field_hd). Returns a namespace: experiment, periods
+    (epoch_periods), data {(landmark, instance): frames / head direction / spikes / coverage}, units (uid + IDs),
+    arena_centre, arena_radius."""
     db = hd._db(db)
     periods = epoch_periods(experiment, db)
     settings = {"min_speed": None if min_speed is None else float(min_speed),
@@ -168,10 +173,14 @@ def load_ov_data(experiment, min_speed=None, labels=hd.LABELS, cache_dir=CACHE_D
     else:
         centre, radius = expt._arena(db, experiment)
         cache = {"data": {}, "units": pd.DataFrame(), "arena": (centre, radius)}
-    todo = [p for p in periods.to_dict("records") if (p["landmark"], p["instance"]) not in cache["data"]]
+    # periods cached before head direction was stored are loaded again (same frames, so results stay valid)
+    loaded = lambda d: d is not None and ("hd" in d or not head_direction)
+    todo = [p for p in periods.to_dict("records") if not loaded(cache["data"].get((p["landmark"], p["instance"])))]
     if verbose:
+        stale = sum((p["landmark"], p["instance"]) in cache["data"] for p in todo)
         print(f"{experiment}: {len(periods)} periods, {len(periods) - len(todo)} loaded, {len(todo)} to load "
-              f"({sum(p['sole_h'] for p in todo):.1f} h) -> {path}")
+              f"({sum(p['sole_h'] for p in todo):.1f} h{f'; {stale} cached without head direction' if stale else ''})"
+              f" -> {path}")
     for p in todo:
         t0 = time.time()
         sess = hd.load_session(experiment, periods=(p["landmark"], p["instance"]), labels=labels, db=db,
@@ -191,9 +200,11 @@ def load_ov_data(experiment, min_speed=None, labels=hd.LABELS, cache_dir=CACHE_D
 
 def _unit_epoch(data, keys, uid, arena):
     """One unit's epoch from periods `keys` (instances of one position, or the empty arena): its frames within its
-    recorded time, aligned on the object and joined end to end, its spikes on that joined clock, and the
-    SpatialContext over the arena square. None if the unit has no frames there."""
-    xs, ys, spikes, offset = [], [], [], 0
+    recorded time, aligned on the object and joined end to end, its spikes on that joined clock, the
+    SpatialContext over the arena square, and hd (head direction per frame, rad, NaN = unreliable; None if the data
+    cache predates it). None if the unit has no frames there."""
+    xs, ys, hds, spikes, offset = [], [], [], [], 0
+    has_hd = all("hd" in data[k] for k in keys)
     objects = np.array([data[k]["object_xy"] for k in keys], dtype=float)
     centre = objects.mean(axis=0) if np.isfinite(objects).all() else np.array([np.nan, np.nan])
     dt = data[keys[0]]["dt"]
@@ -210,6 +221,8 @@ def _unit_epoch(data, keys, uid, arena):
         shift = centre - obj if np.isfinite(centre).all() else np.zeros(2)
         xs.append(d["x"][inside] + shift[0])
         ys.append(d["y"][inside] + shift[1])
+        if has_hd:
+            hds.append(d["hd"][inside])
         spikes.append((offset + hd._closest_frame(t, d["spikes"][uid])) * dt)
         offset += len(t)
     if not offset:
@@ -218,7 +231,8 @@ def _unit_epoch(data, keys, uid, arena):
     t_join = np.arange(offset) * dt
     ctx = sps.prepare_spatial_context(np.concatenate(xs), np.concatenate(ys), t_join, PLACE_BIN_CM,
                                       x_range=(cx - r, cx + r), y_range=(cy - r, cy + r), position_smooth_window=None)
-    return SimpleNamespace(ctx=ctx, spikes=np.sort(np.concatenate(spikes)), object_xy=centre, time_s=offset * dt)
+    return SimpleNamespace(ctx=ctx, spikes=np.sort(np.concatenate(spikes)), object_xy=centre, time_s=offset * dt,
+                           hd=np.concatenate(hds) if has_hd else None)
 
 
 def unit_epochs(ovd, identity, uid, min_spikes=MIN_SPIKES):
@@ -366,7 +380,8 @@ def ov_analysis(experiment, identities=IDENTITIES, min_speed=None, labels=hd.LAB
     if verbose:
         print(f"{experiment}: {len(identities) - len(todo)} of {len(identities)} identities analysed -> {path}")
     if todo:
-        ovd = data if data is not None else load_ov_data(experiment, min_speed, labels, cache_dir, db, verbose)
+        ovd = data if data is not None else load_ov_data(experiment, min_speed, labels, cache_dir, db, verbose,
+                                                         head_direction=False)
         ids = ovd.units.set_index("uid")
         for identity in todo:
             t0 = time.time()
@@ -615,7 +630,7 @@ def add_ov_score_novelty(units, experiments, min_speed=None, labels=hd.LABELS, c
     experiments = [experiments] if isinstance(experiments, str) else list(experiments)
     per_position, per_unit = [], []
     for exp in experiments:
-        ovd = load_ov_data(exp, min_speed, labels, cache_dir, db, verbose=False)
+        ovd = load_ov_data(exp, min_speed, labels, cache_dir, db, verbose=False, head_direction=False)
         a, b = ov_score_novelty(units, ovd, **kwargs)
         per_position.append(a)
         per_unit.append(b)
