@@ -22,14 +22,17 @@ Tracking A unit's spikes exist only during its blocks (with the chosen labels) a
          coverage = union of those blocks ∩ EphysChunks of its insertion. Per period selection, each unit gets
          tracked_s / tracked_fraction of the epoch and tracked_throughout (>= THROUGHOUT of it). Its tuning is computed
          over epoch ∩ valid head direction ∩ its coverage only, so untracked time doesn't lower its rates.
-Test     Tuning curves nap.compute_tuning_curves (BINS bins over 0..2pi) and nap.compute_mutual_information (Skaggs,
-         bits/spike). Null: the unit's spike train circularly shifted along its own analysed frames (valid
-         head-direction frames joined end to end) by a random MIN_SHIFT_S .. T - MIN_SHIFT_S, N_SHUFFLES times, which
-         keeps its firing statistics and the behaviour but breaks their alignment; the same occupancy and pynapple MI
-         formula give the null MI. p_mi = (1 + #null >= observed) / (1 + N_SHUFFLES).
+Test     Tuning curves (BINS bins over 0..2pi): each spike goes to its closest analysed frame and that frame's bin;
+         rate = spikes per bin / time per bin (frames / fs). Mutual information with pynapple's formula (Skaggs,
+         bits/spike); mean vector length r and preferred direction theta from x = sum(cos(angle) * rate) / sum(rate),
+         y = the same with sin, r = sqrt(x^2 + y^2), theta = arctan2(y, x). The observed values and every shuffle go
+         through the same code (_curve / _shuffle_null). Null: the unit's spike train circularly shifted along its
+         own analysed frames (valid head-direction frames joined end to end) by a random MIN_SHIFT_S .. T -
+         MIN_SHIFT_S, N_SHUFFLES times, which keeps its firing statistics and the behaviour but breaks their
+         alignment; the same occupancy gives the null MI and r. p_mi = (1 + #null >= observed) / (1 + N_SHUFFLES),
+         p_mvl the same for r.
          hd_cell = p_mi < ALPHA, among units with >= MIN_TIME_S analysed and >= MIN_SPIKES spikes in it.
-         Also reported: mean vector length (Rayleigh R of the tuning curve) with its p from the same shuffles,
-         preferred direction (mean vector angle), peak rate (smoothed) and stability_r (Pearson r of the smoothed
+         Also reported: r (mvl) with p_mvl, preferred direction (theta), peak rate (smoothed) and stability_r (Pearson r of the smoothed
          curves of the first and second half of the analysed frames). Add criteria on these if you want stricter
          HD cells (e.g. p_mvl < ALPHA and stability_r > 0.5).
 Coverage min_bin_s (time facing the least visited bin) and occupancy_mvl (how unevenly directions were sampled, 0 =
@@ -69,8 +72,8 @@ from utils.dj_queries import (experiment_end, kinematics_between, merge_windows,
 
 LABELS = ["good"]          # bombcell effective labels of the units kept (None = every matched unit)
 MIN_HD_CONFIDENCE = 0.5    # drop frames with an unreliable ear axis
-BINS = 60                  # 6 deg head-direction bins
-MIN_TIME_S = 300.0         # min analysed time (valid head direction while tracked) for a unit to be tested
+BINS = 12                  # 30 deg head-direction bins
+MIN_TIME_S = 900.0         # min analysed time (valid head direction while tracked) for a unit to be tested
 MIN_SPIKES = 100           # min spikes in that time
 N_SHUFFLES = 200          # circular shifts per unit
 MIN_SHIFT_S = 20.0         # shifts at least this long (and at most T - this), so the null breaks the HD alignment
@@ -266,12 +269,22 @@ def _smooth(curve, sigma=SMOOTH_SIGMA):
     return gaussian_filter1d(np.nan_to_num(curve), sigma, mode="wrap", axis=-1)
 
 
-def _mean_vector(curves, centres):
-    """(Rayleigh vector length, angle in deg 0..360) of tuning curve(s), unvisited bins ignored."""
-    r = np.nan_to_num(curves)
-    z = (r * np.exp(1j * centres)).sum(axis=-1)
+def _mean_vector(firing, angles):
+    """(mean vector length r, preferred direction theta in deg 0..360) of tuning curve(s) `firing` (rate per bin,
+    last axis) at bin centres `angles` (rad). Unvisited (NaN) bins count as 0."""
+    firing = np.nan_to_num(firing)
     with np.errstate(divide="ignore", invalid="ignore"):
-        return np.abs(z) / r.sum(axis=-1), np.degrees(np.angle(z)) % 360
+        x = np.sum(np.cos(angles) * firing, axis=-1) / np.sum(firing, axis=-1)
+        y = np.sum(np.sin(angles) * firing, axis=-1) / np.sum(firing, axis=-1)
+    theta = np.arctan2(y, x)
+    r = np.sqrt(x**2 + y**2)
+    return r, np.degrees(theta) % 360
+
+
+def _curve(frame_bins, spike_frames, occupancy, fs):
+    """Tuning curve (Hz per bin) of spikes at frames `spike_frames`: spikes per bin / time per bin. The observed curve
+    and every shuffle (_shuffle_null) are built this way."""
+    return _rates(np.bincount(frame_bins[spike_frames], minlength=len(occupancy)), occupancy, fs)
 
 
 def _mutual_information(curves, occupancy, centres, rate):
@@ -372,10 +385,6 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
     min_shift = int(round(MIN_SHIFT_S * s.fs))
     curves, null_mi, occupancy_s = [], {}, {}
     for ep_u, uids in groups.values():
-        tc = nap.compute_tuning_curves(s.spikes[uids], s.hd, bins=edges, epochs=ep_u, fs=s.fs,
-                                       feature_names=["head_direction"])
-        mi = nap.compute_mutual_information(tc)
-        rates = pd.Series(np.asarray(tc.attrs["rates"], dtype=float), index=tc["unit"].values)  # spikes / epoch length
         frames = s.hd.restrict(ep_u)
         t_f, b_f = frames.index.values, _bin_index(frames.values, edges)
         occupancy = np.bincount(b_f, minlength=bins).astype(float)
@@ -383,16 +392,17 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
         half = len(b_f) // 2
         for uid in uids:
             idx = _closest_frame(t_f, s.spikes[uid].restrict(ep_u).index.values)
-            rate = float(rates[uid])
-            observed = tc.sel(unit=uid).values
+            assert len(idx) == rows[uid]["n_spikes"], uid
+            rate = len(idx) / (len(b_f) / s.fs)   # spikes / analysed frame time, as the shuffles
+            observed = _curve(b_f, idx, occupancy, s.fs)
             null, null_mvl = _shuffle_null(idx, b_f, occupancy, centres, s.fs, rate, n_shuffles, min_shift, rng)
-            mi_obs = float(mi.loc[uid, "bits/spike"])
+            mi_obs = float(_mutual_information(observed[None], occupancy, centres, rate)[0])
             mvl, preferred = _mean_vector(observed, centres)
             first = _rates(np.bincount(b_f[idx[idx < half]], minlength=bins), np.bincount(b_f[:half], minlength=bins), s.fs)
             second = _rates(np.bincount(b_f[idx[idx >= half]], minlength=bins), np.bincount(b_f[half:], minlength=bins),
                             s.fs)
             rows[uid].update({
-                "mean_rate_hz": rate, "mi_bits_per_spike": mi_obs, "mi_bits_per_s": float(mi.loc[uid, "bits/sec"]),
+                "mean_rate_hz": rate, "mi_bits_per_spike": mi_obs, "mi_bits_per_s": mi_obs * rate,
                 "mi_null_q": float(np.quantile(null, 1 - alpha)),
                 "p_mi": (1 + np.sum(null >= mi_obs)) / (1 + n_shuffles),
                 "mvl": float(mvl), "p_mvl": (1 + np.sum(null_mvl >= mvl)) / (1 + n_shuffles),
@@ -401,7 +411,8 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
             })
             null_mi[uid] = null
             occupancy_s[uid] = occupancy / s.fs
-        curves.append(xr.DataArray(tc.values, coords=tc.coords, dims=tc.dims))  # occupancy attrs differ per group
+            curves.append(xr.DataArray(observed[None], coords={"unit": [uid], "head_direction": centres},
+                                       dims=("unit", "head_direction")))
 
     units = pd.DataFrame(list(rows.values())).set_index("uid").reindex(columns=RESULT_COLUMNS)  # all, if none tested
     units = s.units[ID_COLUMNS].join(units).reset_index()
@@ -441,6 +452,85 @@ def compare(results, metrics=("tracked_fraction", "tested", "hd_cell", "mi_bits_
     print(f"{int(out['tested_in_all'].sum())} units tested in every condition; HD cells among them: {counts}; "
           f"HD in all: {int((out['hd_in_all'] & out['tested_in_all']).sum())}")
     return out
+
+
+def _settings_tag(lights, min_speed, n_shuffles, labels, **extra):
+    """Short hash of every setting that changes the cached results (cache file names)."""
+    # types normalised so 3 and 3.0 (notebook vs scripts/run_hd_*.py) share one cache file
+    settings = {"lights": tuple(map(str, lights)), "min_speed": None if min_speed is None else float(min_speed),
+                "n_shuffles": int(n_shuffles), "labels": tuple(map(str, labels or ())), "bins": int(BINS),
+                "min_hd_confidence": float(MIN_HD_CONFIDENCE), "min_time_s": float(MIN_TIME_S),
+                "min_spikes": int(MIN_SPIKES), "min_shift_s": float(MIN_SHIFT_S), "alpha": float(ALPHA),
+                "method": 2, **extra}   # 2: observed curves binned as the shuffles (_curve), not by pynapple
+    return hashlib.md5(repr(sorted(settings.items())).encode()).hexdigest()[:8]
+
+
+def _result_rows(r, key):
+    """hd_tuning result -> (unit rows with `key`, tuning_curve and occupancy_s; summary row with `key`)."""
+    tc = {} if r.tuning_curves is None else dict(zip(r.tuning_curves["unit"].values, r.tuning_curves.values))
+    units = r.units.drop(columns="block_units").assign(**key, tuning_curve=r.units["uid"].map(lambda uid: tc.get(uid)),
+                                                       occupancy_s=r.units["uid"].map(lambda uid: r.occupancy_s.get(uid)))
+    return units, {**key, **r.summary.drop(["experiment", "light"]).to_dict(), "cache_version": CACHE_VERSION}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the whole recording
+
+WHOLE_CACHE_DIR = Path(__file__).resolve().parents[1] / "results" / "hd_whole"
+
+
+def whole_tuning(experiments, lights=LIGHTS, min_speed=None, n_shuffles=N_SHUFFLES, labels=LABELS, per_block=True,
+                 cache_dir=WHOLE_CACHE_DIR, db=None, verbose=True):
+    """hd_tuning of every unit over the whole experiment ("all": every landmark configuration, empty arena, sleep,
+    ...), each unit over its own recorded time only (its blocks ∩ ephys chunks, see hd_tuning), for each light
+    condition in `lights`. per_block also tunes each unit-matching block on its own (all time only), to check a
+    pooled unit kept the same tuning across blocks (a matching error or drift broadens the pooled curve).
+
+    Slow: every spike of the experiment is fetched (run scripts/hpc/hd_whole.sh on the HPC). Each experiment's
+    results go to cache_dir/<experiment>__<settings hash>.pkl once computed, and load from there afterwards.
+    Returns (units, summary): one row per unit x scope x light (experiment, scope "whole" / "block", block_start,
+    block_end (NaT for whole), light, IDs, the hd_tuning columns, tuning_curve, occupancy_s; block rows only for units
+    tracked in that block), and one row per scope x light (the hd_tuning summary)."""
+    db = _db(db)
+    experiments = [experiments] if isinstance(experiments, str) else list(experiments)
+    tag = _settings_tag(lights, min_speed, n_shuffles, labels, scope="whole", per_block=bool(per_block))
+    units, summary = [], []
+    for exp in experiments:
+        path = Path(cache_dir) / f"{exp}__{tag}.pkl"
+        if path.exists():
+            cache = pd.read_pickle(path)
+            if verbose:
+                print(f"{exp}: cached -> {path}")
+        else:
+            t0 = time.time()
+            sess = load_session(exp, periods="all", labels=labels, db=db, verbose=verbose)
+            new_units, new_summary = [], []
+            for light in lights:
+                r = hd_tuning(sess, light=None if light == "all" else light, min_speed=min_speed,
+                              n_shuffles=n_shuffles, verbose=verbose)
+                u, s = _result_rows(r, {"experiment": exp, "scope": "whole", "block_start": pd.NaT,
+                                        "block_end": pd.NaT, "light": light})
+                new_units.append(u)
+                new_summary.append(s)
+            if per_block:
+                windows = sess.unit_blocks[["block_start", "block_end"]].drop_duplicates().sort_values("block_start")
+                for w in windows.itertuples():
+                    r = hd_tuning(sess, min_speed=min_speed, n_shuffles=n_shuffles,
+                                  restrict=[(w.block_start, w.block_end)], verbose=verbose)
+                    u, s = _result_rows(r, {"experiment": exp, "scope": "block", "block_start": w.block_start,
+                                            "block_end": w.block_end, "light": "all"})
+                    new_units.append(u[u["tracked_s"] > 0])
+                    new_summary.append(s)
+            cache = {"units": pd.concat(new_units, ignore_index=True), "summary": pd.DataFrame(new_summary)}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            pd.to_pickle(cache, path)
+            if verbose:
+                print(f"{exp}: done in {(time.time() - t0) / 60:.1f} min, saved -> {path}")
+            del sess
+        units.append(cache["units"])
+        summary.append(cache["summary"])
+    keep = lambda frames: [d for d in frames if len(d)] or [pd.DataFrame()]  # noqa: E731
+    return pd.concat(keep(units), ignore_index=True), pd.concat(keep(summary), ignore_index=True)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -510,12 +600,7 @@ def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=No
     experiments = [experiments] if isinstance(experiments, str) else list(experiments)
     if transitions is None:
         transitions = landmark_transitions(experiments, db=db)
-    # types normalised so 3 and 3.0 (notebook vs scripts/run_hd_transitions.py) share one cache file
-    settings = {"lights": tuple(map(str, lights)), "min_speed": None if min_speed is None else float(min_speed),
-                "n_shuffles": int(n_shuffles), "labels": tuple(map(str, labels or ())), "bins": int(BINS),
-                "min_hd_confidence": float(MIN_HD_CONFIDENCE), "min_time_s": float(MIN_TIME_S),
-                "min_spikes": int(MIN_SPIKES), "min_shift_s": float(MIN_SHIFT_S), "alpha": float(ALPHA)}
-    tag = hashlib.md5(repr(sorted(settings.items())).encode()).hexdigest()[:8]
+    tag = _settings_tag(lights, min_speed, n_shuffles, labels)
     units, summary = [], []
     for exp in experiments:
         t = transitions[transitions["experiment"] == exp]
@@ -542,13 +627,9 @@ def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=No
                 r = hd_tuning(sess, periods=(lm, int(inst)), light=None if light == "all" else light,
                               min_speed=min_speed, n_shuffles=n_shuffles, restrict=seq.loc[(lm, inst), "sole"],
                               verbose=verbose)
-                key = {"experiment": exp, "landmark": lm, "instance": int(inst), "light": light}
-                tc = {} if r.tuning_curves is None else dict(zip(r.tuning_curves["unit"].values, r.tuning_curves.values))
-                new_units.append(r.units.drop(columns="block_units")
-                                 .assign(**key, tuning_curve=r.units["uid"].map(lambda uid: tc.get(uid)),
-                                         occupancy_s=r.units["uid"].map(lambda uid: r.occupancy_s.get(uid))))
-                new_summary.append({**key, **r.summary.drop(["experiment", "light"]).to_dict(),
-                                    "cache_version": CACHE_VERSION})
+                u, s = _result_rows(r, {"experiment": exp, "landmark": lm, "instance": int(inst), "light": light})
+                new_units.append(u)
+                new_summary.append(s)
             other = lambda d: d[~(d["landmark"].eq(lm) & d["instance"].eq(inst))] if len(d) else d  # drops stale rows
             cache = {"units": pd.concat([d for d in (other(cache["units"]), *new_units) if len(d)], ignore_index=True),
                      "summary": pd.concat([d for d in (other(cache["summary"]), pd.DataFrame(new_summary)) if len(d)],

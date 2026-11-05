@@ -270,3 +270,32 @@ def plot_field_hd_summary(fhd, units=None, criterion=None):
     fig.suptitle(f"Head-direction modulation inside the OV field{label}", fontsize=9)
     fig.tight_layout()
     return fig
+
+
+def plot_field_hd_counts(fhd, units, criterion="ov_cell_score"):
+    """Per identity, of the units passing `criterion` (a column of ov_cells units): how many had a tested field with
+    an mvl above its head-direction shifts (p_mvl < ALPHA), a stable preferred direction, and both (hd_modulated)."""
+    keep = units.loc[units["tested"].eq(True) & units[criterion].eq(True), ["experiment", "identity", "uid"]]
+    f = keep.merge(fhd[["experiment", "identity", "uid", "field_tested", "p_mvl", "stable", "hd_modulated"]],
+                   how="left")
+    tested = f["field_tested"].eq(True)
+    above = tested & (f["p_mvl"] < ALPHA)
+    stable = tested & f["stable"].eq(True)
+    criteria = {"OV cells": pd.Series(True, index=f.index), f"mvl > shifts\n(p < {ALPHA:g})": above, f"stable\n(≤ {STABLE_DEG:g}°)": stable,
+                "mvl > shifts\n& stable": tested & f["hd_modulated"].eq(True)}
+    identities = [i for i in ov.IDENTITIES if i in set(f["identity"])]
+    fig, axes = plt.subplots(1, max(len(identities), 1), figsize=(1.0 + 1.1 * len(criteria) * max(len(identities), 1),
+                                                                   4.2), squeeze=False, sharey=True)
+    x = np.arange(len(criteria))
+    for ax, identity in zip(axes[0], identities):
+        mine = f["identity"].eq(identity)
+        counts = [int((c & mine).sum()) for c in criteria.values()]
+        ax.bar(x, counts, width=0.6, color=ov.SUMMARY_COLOURS[0])
+        for xi, c in zip(x, counts):
+            ax.text(xi, c, str(c), ha="center", va="bottom", fontsize=8, color=FG)
+        ax.set_xticks(x, list(criteria), fontsize=8)
+        ax.set_title(f"{identity}: {int(mine.sum())} unit-experiments ({criterion})", fontsize=9)
+    axes[0, 0].set_ylabel("units")
+    fig.suptitle("Head-direction modulation inside the OV field", fontsize=9)
+    fig.tight_layout()
+    return fig

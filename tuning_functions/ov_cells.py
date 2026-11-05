@@ -35,6 +35,9 @@ Novelty  ov_score_novelty / add_ov_score_novelty, for the OV-score cells: the fi
          placed at object_P + vector in each position must have no field there in the empty arena (circle vs circular
          shifts, p >= ROI_ALPHA) and fire > FOLLOW_RATIO x the empty-arena rate there with the object present;
          ov_cell_novel = OV-score cell novel in every testable position. Needs the data cache (empty-arena spikes).
+Room     ov_score_place_control / add_ov_score_place_control, for the OV-score cells: place_r against its own
+         circular shifts (paired with the OV score's; ov_cell_not_place = place_r not significant or z_place < z_ov)
+         and the follows-the-object check below applied to the map field (ov_cell_follows). Needs the data cache.
 Follows  add_follow_flags (applied by ov_cells): a confirmed field follows the object if, in every other position Q
          where it was tested and the two circles don't overlap (objects >= 2 ROI_RADIUS_CM apart), the rate at
          object_Q + vector is > FOLLOW_RATIO x the rate at the field's old room location (place_rate_<Q>). Confirmation
@@ -50,6 +53,7 @@ from types import SimpleNamespace
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.ndimage import gaussian_filter
 
 from behavioural_functions import exploration_patterns as expt
 from behavioural_functions.escape_stats import FG
@@ -88,6 +92,7 @@ ROI_ALPHA = 0.01
 FOLLOW_RATIO = 1.5         # follows the object: rate at object + vector > this x the rate at the field's old location
 VARIANTS = ("paper", "corrected")
 DATA_VERSION = 1
+PLACE_MAP_VERSION = 2       # 2: room maps smoothed as counts / time (ov_analysis refreshes older results' maps)
 CACHE_DIR = Path(__file__).resolve().parents[1] / "results" / "ov_cells"
 ID_COLUMNS = ["subject", "insertion_number", "electrode_group", "global_unit", "label"]
 SUMMARY_COLOURS = ("#3987e5", "#d95926")   # OV cells / of which HD cells, CVD-checked on black
@@ -154,6 +159,13 @@ def _extract(sess, period, min_speed):
             "coverage": coverage}
 
 
+def _data_path(experiment, min_speed, labels, cache_dir):
+    settings = {"min_speed": None if min_speed is None else float(min_speed),
+                "labels": tuple(map(str, labels or ())), "version": DATA_VERSION}
+    tag = hashlib.md5(repr(sorted(settings.items())).encode()).hexdigest()[:8]
+    return Path(cache_dir) / f"{experiment}__data__{tag}.pkl"
+
+
 def load_ov_data(experiment, min_speed=None, labels=hd.LABELS, cache_dir=CACHE_DIR, db=None, verbose=True,
                  head_direction=True):
     """Frames and spikes of every analysed period of an experiment (epoch_periods), fetched one period at a time
@@ -164,10 +176,7 @@ def load_ov_data(experiment, min_speed=None, labels=hd.LABELS, cache_dir=CACHE_D
     arena_centre, arena_radius."""
     db = hd._db(db)
     periods = epoch_periods(experiment, db)
-    settings = {"min_speed": None if min_speed is None else float(min_speed),
-                "labels": tuple(map(str, labels or ())), "version": DATA_VERSION}
-    tag = hashlib.md5(repr(sorted(settings.items())).encode()).hexdigest()[:8]
-    path = Path(cache_dir) / f"{experiment}__data__{tag}.pkl"
+    path = _data_path(experiment, min_speed, labels, cache_dir)
     if path.exists():
         cache = pd.read_pickle(path)
     else:
@@ -252,10 +261,52 @@ def unit_epochs(ovd, identity, uid, min_spikes=MIN_SPIKES):
 # ---------------------------------------------------------------------------------------------------------------
 # the two strategies for one unit
 
-def _place_map(epoch):
-    """Smoothed Cartesian rate map (Hz) of one epoch over the arena square (PLACE_BIN_CM bins)."""
-    return sps.compute_rate_map(epoch.spikes, epoch.ctx.smoothed_x, epoch.ctx.smoothed_y, epoch.ctx.pos_t,
-                                PLACE_BIN_CM, smooth_sd_bins=PLACE_SMOOTH_BINS, spatial_context=epoch.ctx)["rate_map"]
+def _place_map(epoch, spikes=None):
+    """Smoothed Cartesian rate map (Hz) of one epoch over the arena square (PLACE_BIN_CM bins): spike counts and time
+    per bin smoothed separately (PLACE_SMOOTH_BINS) and divided, NaN where never visited. (Smoothing the rate with
+    unvisited bins as 0, as spatial_score.compute_rate_map does, darkens every map alike at the arena wall, which
+    alone correlates the maps of different positions.) spikes = other spike times on the epoch's clock (e.g.
+    shifted) instead of its own."""
+    ctx = epoch.ctx
+    i = sps.match_spikes_to_position(epoch.spikes if spikes is None else spikes, ctx.pos_t)
+    counts = sps.compute_spike_count_map(ctx.position_bin_ix[i], ctx.position_bin_iy[i], ctx.bins)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(ctx.occupancy_map > 0, gaussian_filter(counts, PLACE_SMOOTH_BINS, mode="constant")
+                        / gaussian_filter(ctx.occupancy_map, PLACE_SMOOTH_BINS, mode="constant"), np.nan)
+
+
+def _epoch_part(epoch, part, arena):
+    """The epoch restricted to a fraction (start, end) of its joined time, e.g. (0, 0.5) = its first half."""
+    t = epoch.ctx.pos_t
+    lo, hi = np.asarray(part, dtype=float) * epoch.time_s
+    keep = (t >= lo) & (t < hi)
+    (cx, cy), r = arena
+    ctx = sps.prepare_spatial_context(epoch.ctx.smoothed_x[keep], epoch.ctx.smoothed_y[keep], t[keep] - lo,
+                                      PLACE_BIN_CM, x_range=(cx - r, cx + r), y_range=(cy - r, cy + r),
+                                      position_smooth_window=None)
+    spikes = epoch.spikes[(epoch.spikes >= lo) & (epoch.spikes < hi)] - lo
+    return SimpleNamespace(ctx=ctx, spikes=spikes, object_xy=epoch.object_xy,
+                           time_s=keep.sum() * epoch.time_s / len(t), hd=None if epoch.hd is None else epoch.hd[keep])
+
+
+def _refresh_place_maps(units, ovd):
+    """place_maps, place_r and empty_place_map of the tested rows recomputed with the current _place_map (results
+    from before PLACE_MAP_VERSION); nothing else changes."""
+    place_maps = list(units["place_maps"]) if "place_maps" in units else [None] * len(units)
+    place_r = units["place_r"].to_numpy(dtype=float).copy()
+    empty = [None] * len(units)
+    for k, r in enumerate(units.itertuples()):
+        if not r.tested:
+            continue
+        epochs = unit_epochs(ovd, r.identity, r.uid)
+        positions = r.positions.split(",")
+        place = [_place_map(epochs[p]) for p in positions]
+        place_maps[k] = [m.astype(np.float32) for m in place]
+        place_r[k] = ovs.ov_score_from_maps(place, [epochs[p].ctx.occupancy_map for p in positions], MIN_OCCUPANCY_S)
+        e = epochs.get(EMPTY)
+        empty[k] = _place_map(e).astype(np.float32) if e is not None and e.time_s > 0 else None
+    return units.assign(place_maps=pd.Series(place_maps, index=units.index, dtype=object), place_r=place_r,
+                        empty_place_map=pd.Series(empty, index=units.index, dtype=object))
 
 
 def _ov_score(epochs, positions, arena_radius, n_shuffles, rng):
@@ -375,7 +426,19 @@ def ov_analysis(experiment, identities=IDENTITIES, min_speed=None, labels=hd.LAB
     counts and flags, maps for plot_ov_maps); fields = one row per Bayesian field (module doc)."""
     tag = hashlib.md5(repr(sorted(_settings(min_speed, labels, n_shuffles, seed).items())).encode()).hexdigest()[:8]
     path = Path(cache_dir) / f"{experiment}__{tag}.pkl"
-    cache = pd.read_pickle(path) if path.exists() else {"units": pd.DataFrame(), "fields": pd.DataFrame(), "done": []}
+    cache = pd.read_pickle(path) if path.exists() else {"units": pd.DataFrame(), "fields": pd.DataFrame(), "done": [],
+                                                        "place_map_version": PLACE_MAP_VERSION}
+    # room maps / place_r of older results (zero-filled smoothing, no empty-arena map): recomputed once from the data
+    # cache, if it is here (seconds; the OV score and Bayesian results don't change)
+    if (len(cache["units"]) and cache.get("place_map_version", 1) < PLACE_MAP_VERSION
+            and (data is not None or _data_path(experiment, min_speed, labels, cache_dir).exists())):
+        data = data if data is not None else load_ov_data(experiment, min_speed, labels, cache_dir, db, False,
+                                                          head_direction=False)
+        cache["units"] = _refresh_place_maps(cache["units"], data)
+        cache["place_map_version"] = PLACE_MAP_VERSION
+        pd.to_pickle(cache, path)
+        if verbose:
+            print(f"{experiment}: room maps, place_r and empty-arena maps recomputed in {path}")
     todo = [i for i in identities if i not in cache["done"]]
     if verbose:
         print(f"{experiment}: {len(identities) - len(todo)} of {len(identities)} identities analysed -> {path}")
@@ -412,7 +475,8 @@ def ov_analysis(experiment, identities=IDENTITIES, min_speed=None, labels=hd.LAB
                                         ignore_index=True),
                      "fields": pd.concat([d for d in (cache["fields"], pd.DataFrame(fields)) if len(d)],
                                          ignore_index=True),
-                     "done": cache["done"] + [identity], "arena": (ovd.arena_centre, ovd.arena_radius)}
+                     "done": cache["done"] + [identity], "arena": (ovd.arena_centre, ovd.arena_radius),
+                     "place_map_version": cache.get("place_map_version", 1)}
             path.parent.mkdir(parents=True, exist_ok=True)
             pd.to_pickle(cache, path)
             if verbose:
@@ -646,6 +710,114 @@ def add_ov_score_novelty(units, experiments, min_speed=None, labels=hd.LABELS, c
     return units, per_position
 
 
+def ov_score_place_control(units, ovd, criterion="ov_cell_score", ratio=FOLLOW_RATIO, n_shuffles=N_SHUFFLES,
+                           seed=0):
+    """Room or object? For ovd.experiment's units passing `criterion`:
+    1. place_r against its own null: N circular shifts per epoch (as the OV score's), each shift applied to both the
+       object-centred and the room maps (paired). place_threshold = PERCENTILE of the shifted place_r, p_place,
+       place_cell = place_r above it; z_ov / z_place = (score - mean of its shifted scores) / their sd, how far
+       each stands above its own null (raw r can't be compared: the room maps have more bins and more smoothing).
+       ov_score is the stored one; only its null is recomputed here (other shifts than ov_analysis).
+    2. Follows the object, as add_follow_flags for the Bayesian fields: field vector = peak of the object-centred
+       map (ov_field_peaks); for each pair of positions P != Q with objects >= 2 * ROI_RADIUS_CM apart and both spots
+       in the arena with >= ROI_MIN_S in Q: in Q, the rate at object_Q + vector > ratio x the rate at
+       object_P + vector (where the field was with the object at P).
+    Returns (pairs, per_unit): one row per unit x (P, Q) (rate_new, rate_old, follows) and one per unit
+    (place_threshold, p_place, place_cell, z_ov, z_place, n_follow_tested, follows_object: all pairs, NA if none)."""
+    units = ov_field_peaks(units[units["experiment"] == ovd.experiment])
+    chosen = units[units["tested"].eq(True) & units[criterion].eq(True)]
+    inside = lambda xy: np.hypot(*(xy - ovd.arena_centre)) <= ovd.arena_radius
+
+    def z(x, null):
+        null = null[np.isfinite(null)]
+        return (x - null.mean()) / null.std() if len(null) > 1 and null.std() > 0 else np.nan
+
+    pairs, per_unit = [], []
+    for r in chosen.itertuples():
+        epochs = unit_epochs(ovd, r.identity, r.uid)
+        positions = [p for p in r.positions.split(",") if p in epochs]
+        if len(positions) < 2:
+            continue
+        rng = np.random.default_rng([seed, int(r.uid)])
+        ov_ctx = [ovs.prepare_ov_position(epochs[p].ctx, *epochs[p].object_xy, bin_size=DIST_BIN_CM,
+                                          angle_bin_rad=np.deg2rad(ANGLE_BIN_DEG), heading_deg=None,
+                                          max_distance=2 * ovd.arena_radius) for p in positions]
+        ov_occ = [c.occupancy_map for c in ov_ctx]
+        place_occ = [epochs[p].ctx.occupancy_map for p in positions]
+        place_r = ovs.ov_score_from_maps([_place_map(epochs[p]) for p in positions], place_occ, MIN_OCCUPANCY_S)
+        null_ov, null_place = np.full(n_shuffles, np.nan), np.full(n_shuffles, np.nan)
+        for i in range(n_shuffles):
+            shifted = []
+            for p in positions:
+                t = epochs[p].ctx.pos_t
+                shift = rng.uniform(MIN_SHIFT_S, t[-1] - t[0] - MIN_SHIFT_S)
+                shifted.append(sps.circular_shift_spike_times(epochs[p].spikes, t, shift))
+            null_ov[i] = ovs.ov_score_from_maps(
+                [ovs.compute_ov_rate_map(s, c, smooth_sd_bins=OV_SMOOTH_BINS, min_occupancy_s=MIN_OCCUPANCY_S)
+                 ["rate_map"] for s, c in zip(shifted, ov_ctx)], ov_occ, MIN_OCCUPANCY_S)
+            null_place[i] = ovs.ov_score_from_maps([_place_map(epochs[p], s) for p, s in zip(positions, shifted)],
+                                                   place_occ, MIN_OCCUPANCY_S)
+        finite = null_place[np.isfinite(null_place)]
+        threshold = float(np.percentile(finite, PERCENTILE)) if len(finite) else np.nan
+        checks = []
+        if np.isfinite(r.peak_distance_cm):
+            theta = np.deg2rad(r.peak_bearing_deg)
+            vector = r.peak_distance_cm * np.array([np.cos(theta), np.sin(theta)])
+            for q in positions:
+                for p in positions:
+                    new, old = epochs[q].object_xy + vector, epochs[p].object_xy + vector
+                    if (p == q or np.hypot(*(epochs[q].object_xy - epochs[p].object_xy)) < 2 * ROI_RADIUS_CM
+                            or not (inside(new) and inside(old))):
+                        continue
+                    a = ct.compute_roi_firing_rate(epochs[q].spikes, epochs[q].ctx, *new, ROI_RADIUS_CM)
+                    b = ct.compute_roi_firing_rate(epochs[q].spikes, epochs[q].ctx, *old, ROI_RADIUS_CM)
+                    if a["time_s"] < ROI_MIN_S or b["time_s"] < ROI_MIN_S:
+                        continue
+                    follows = bool(a["rate_hz"] > ratio * b["rate_hz"])
+                    checks.append(follows)
+                    pairs.append({"experiment": r.experiment, "identity": r.identity, "uid": r.uid,
+                                  "field_from": p, "tested_in": q, "rate_new": a["rate_hz"], "rate_old": b["rate_hz"],
+                                  "follows": follows})
+        per_unit.append({"experiment": r.experiment, "identity": r.identity, "uid": r.uid,
+                         "place_threshold": threshold,
+                         "p_place": (1 + int(np.sum(finite >= place_r))) / (1 + len(finite)) if len(finite) else np.nan,
+                         "place_cell": bool(place_r > threshold), "z_ov": z(r.ov_score, null_ov),
+                         "z_place": z(place_r, null_place), "n_follow_tested": len(checks),
+                         "follows_object": all(checks) if checks else pd.NA})
+    per_unit = pd.DataFrame(per_unit)
+    if len(per_unit):
+        per_unit["follows_object"] = per_unit["follows_object"].astype("boolean")
+    return pd.DataFrame(pairs), per_unit
+
+
+def add_ov_score_place_control(units, experiments, min_speed=None, labels=hd.LABELS, cache_dir=CACHE_DIR, db=None,
+                               **kwargs):
+    """ov_score_place_control for every experiment (one data cache loaded at a time), merged into units (NA for
+    units not checked), plus ov_cell_not_place (OV-score cell whose place_r isn't significant, or stands less far
+    above its null than the OV score: z_place < z_ov) and ov_cell_follows (OV-score cell whose field follows the
+    object in every testable pair). Returns (units, pairs)."""
+    experiments = [experiments] if isinstance(experiments, str) else list(experiments)
+    pairs, per_unit = [], []
+    for exp in experiments:
+        ovd = load_ov_data(exp, min_speed, labels, cache_dir, db, verbose=False, head_direction=False)
+        a, b = ov_score_place_control(units, ovd, **kwargs)
+        pairs.append(a)
+        per_unit.append(b)
+        del ovd
+    keep = lambda frames: [d for d in frames if len(d)] or [pd.DataFrame()]
+    pairs, per_unit = pd.concat(keep(pairs), ignore_index=True), pd.concat(keep(per_unit), ignore_index=True)
+    cols = ["place_threshold", "p_place", "place_cell", "z_ov", "z_place", "n_follow_tested", "follows_object",
+            "ov_cell_not_place", "ov_cell_follows"]
+    units = units.drop(columns=cols, errors="ignore")
+    if len(per_unit):
+        units = units.merge(per_unit, on=["experiment", "identity", "uid"], how="left")
+        score = units["ov_cell_score"].eq(True)
+        room = units["place_cell"].astype("boolean").fillna(True).astype(bool)
+        units["ov_cell_not_place"] = score & units["place_cell"].notna() & (~room | (units["z_ov"] > units["z_place"]))
+        units["ov_cell_follows"] = score & units["follows_object"].astype("boolean").fillna(False).astype(bool)
+    return units, pairs
+
+
 def compare_with_hd(units, hd_tuning, is_hd):
     """units with hd_cell_identity (an HD cell, by is_hd, in any configuration of that identity, all time) and
     hd_cell_any (in any configuration) from hd_cells.transition_tuning rows; NaN = not in the HD analysis."""
@@ -669,16 +841,24 @@ def _unit_row(units, experiment, identity, uid):
     return r.iloc[0]
 
 
-def plot_ov_maps(units, experiment, identity, uid, ovd=None):
+def plot_ov_maps(units, experiment, identity, uid, ovd=None, empty_part=None):
     """Top: distance x bearing rate maps (object -> animal; bearing 0 = arena +x, counter-clockwise) per position,
     bins with < MIN_OCCUPANCY_S blank. Bottom: Cartesian rate maps with the arena wall and the object (x), then the
     empty arena with every position's object location marked; the bottom row shares one colour scale. The empty
-    arena map comes from the results, or (results from before it was stored) from ovd = load_ov_data(...)."""
+    arena map comes from the results, or (results from before it was stored) from ovd = load_ov_data(...).
+    empty_part = (start, end) fraction of the empty-arena time to map instead, e.g. (0, 0.5) = its first half
+    (needs ovd; the empty-arena periods are joined in time order)."""
     r = _unit_row(units, experiment, identity, uid)
     positions = r["positions"].split(",")
     n = len(positions)
     empty = r.get("empty_place_map")
-    if (empty is None or (np.isscalar(empty) and pd.isna(empty))) and ovd is not None:
+    if empty_part is not None:
+        if ovd is None:
+            raise ValueError("empty_part needs ovd = load_ov_data(...)")
+        e = unit_epochs(ovd, identity, uid).get(EMPTY)
+        e = _epoch_part(e, empty_part, (ovd.arena_centre, ovd.arena_radius)) if e is not None else None
+        empty = _place_map(e) if e is not None and e.time_s > 0 else None
+    elif (empty is None or (np.isscalar(empty) and pd.isna(empty))) and ovd is not None:
         e = unit_epochs(ovd, identity, uid).get(EMPTY)
         empty = _place_map(e) if e is not None and e.time_s > 0 else None
     has_empty = isinstance(empty, np.ndarray)
@@ -700,7 +880,9 @@ def plot_ov_maps(units, experiment, identity, uid, ovd=None):
     (cx, cy), rad = r["arena_centre"], r["arena_radius"]
     maps = list(r["place_maps"]) + ([empty] if has_empty else [])
     vmax = max(float(np.nanmax(m)) for m in maps)   # one scale, so the empty arena compares with the positions
-    titles = [f"{identity} {p} (Hz)" for p in positions] + ["empty arena (Hz)"]
+    titles = [f"{identity} {p} (Hz)" for p in positions] + [
+        "empty arena (Hz)" if empty_part is None else
+        f"empty arena, {empty_part[0]:.0%}-{empty_part[1]:.0%} of its time (Hz)"]
     for i in range(n + 1):
         ax = fig.add_subplot(2, n + 1, n + 1 + i + 1)
         if i == n and not has_empty:
@@ -818,7 +1000,8 @@ def plot_field_distances(units, fields=None, criterion="ov_cell_score", variant=
 
 def plot_ov_summary(units):
     """Per identity: OV cells by each criterion (OV score; OV score with a novel field, if add_ov_score_novelty was
-    applied; Bayesian paper / corrected; OV score and Bayesian corrected; Bayesian corrected with a field that
+    applied; OV score not explained by the room and OV score whose field follows the object, if
+    add_ov_score_place_control was applied; Bayesian paper / corrected; OV score and Bayesian corrected; Bayesian corrected with a field that
     follows the object, if add_follow_flags was applied) and, if
     compare_with_hd was applied, how many of them are HD cells in that identity's
     configurations. n tested in each panel title."""
@@ -826,6 +1009,9 @@ def plot_ov_summary(units):
     criteria = {"OV score": units["ov_cell_score"].eq(True)}
     if "ov_cell_novel" in units:
         criteria["OV score\n+ novel"] = units["ov_cell_novel"].eq(True)
+    if "ov_cell_not_place" in units:
+        criteria["OV score\nnot place"] = units["ov_cell_not_place"].eq(True)
+        criteria["OV score\n+ follows"] = units["ov_cell_follows"].eq(True)
     criteria["Bayes\npaper"] = units.get("ov_cell_bayes_paper", missing).eq(True)
     criteria["Bayes\ncorrected"] = units.get("ov_cell_bayes_corrected", missing).eq(True)
     criteria["OV score &\nBayes corr."] = criteria["OV score"] & criteria["Bayes\ncorrected"]
