@@ -10,3 +10,6 @@ slurm_output/
 # DataJoint credentials (see datajoint.json)
 .secrets/
 .env
+
+.DS_Store
+*.py[cod]
