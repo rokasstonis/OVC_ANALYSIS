@@ -52,6 +52,7 @@ from types import SimpleNamespace
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.colors import LinearSegmentedColormap, to_rgb
 import pandas as pd
 from scipy.ndimage import gaussian_filter
 
@@ -95,7 +96,10 @@ DATA_VERSION = 1
 PLACE_MAP_VERSION = 2       # 2: room maps smoothed as counts / time (ov_analysis refreshes older results' maps)
 CACHE_DIR = Path(__file__).resolve().parents[1] / "results" / "ov_cells"
 ID_COLUMNS = ["subject", "insertion_number", "electrode_group", "global_unit", "label"]
-SUMMARY_COLOURS = ("#3987e5", "#d95926")   # OV cells / of which HD cells, CVD-checked on black
+SUMMARY_COLOURS = ("#00479e", "#d95926")   # OV cells / of which HD cells, CVD-checked on black
+POPULATION_CMAP = LinearSegmentedColormap.from_list(   # plot_ov_population: white (min) to the OV-cell blue (max)
+    "white_blue", ["white", SUMMARY_COLOURS[0]])
+UNIT_COLOURS = (*SUMMARY_COLOURS, "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948")   # plot_ov_overlay
 LOG_POSTERIOR_RANGE = 30.0  # plot_bayes_fields colour scale: log10 posterior / peak from -this to 0 (thousands
                             # of spikes make the posterior extremely peaked)
 
@@ -633,6 +637,366 @@ def plot_bearing_ranked(units, criterion="ov_cell_score", max_distance_cm=None, 
     fig.suptitle(f"Firing vs bearing from the object (allocentric, 0 = arena +x, CCW; {distance}; mean over "
                  f"positions)", fontsize=9)
     fig.tight_layout()
+    return fig
+
+
+def _mean_ov_map(r, min_distance_cm=None, max_distance_cm=None):
+    """(mean of a unit's per-position OV maps over the positions where each bin had >= MIN_OCCUPANCY_S, as
+    bearing_curves; the time in those positions). NaN outside the distance limits and where no position sampled the
+    bin. (None, None) if the unit has no maps."""
+    maps = getattr(r, "ov_maps", None)
+    if not getattr(r, "tested", False) or not isinstance(maps, list):
+        return None, None
+    maps, occ = np.stack(maps).astype(float), np.stack(r.ov_occupancy).astype(float)
+    lower = np.arange(maps.shape[1]) * DIST_BIN_CM
+    keep = (lower >= (min_distance_cm or 0)) & (lower + DIST_BIN_CM <= (max_distance_cm or np.inf))
+    sampled = (occ >= MIN_OCCUPANCY_S) & keep[None, :, None]
+    n = sampled.sum(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.where(n > 0, np.where(sampled, maps, 0).sum(axis=0) / n, np.nan)
+    return mean, np.where(sampled, occ, 0).sum(axis=0)
+
+
+def _scaled(x, normalise):
+    """x / its max ("peak"), (x - min) / (max - min) ("minmax"), (x - mean) / sd ("z") or x (None), ignoring NaN."""
+    if normalise is None:
+        return x
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if normalise == "z":
+            return (x - np.nanmean(x)) / np.nanstd(x)
+        top, bottom = np.nanmax(x), np.nanmin(x)
+        return (x - bottom) / (top - bottom) if normalise == "minmax" else x / top
+
+
+def ov_tuning_sharpness(units, min_distance_cm=None, max_distance_cm=None):
+    """How sharply each tested unit is tuned in the object-centred frame, from its stored OV maps (no recompute),
+    over the distance bins between min_distance_cm and max_distance_cm: polar_info = spatial information (bits /
+    spike, Skaggs) of the mean of its per-position maps (each bin over the positions that sampled it for
+    >= MIN_OCCUPANCY_S, weighted by the time there; high = firing confined to a few distance x bearing bins); bearing_mvl = mean
+    vector length of its bearing curve (0 = flat, 1 = one bearing; unsampled bearings count as 0). Also adds
+    bearing_curves' columns (bearing_curve, preferred_bearing_deg, bearing_modulation) with the same limits. The maps
+    are smoothed (OV_SMOOTH_BINS), which lowers both a little."""
+    out = bearing_curves(units, max_distance_cm, min_distance_cm)
+    info = np.full(len(out), np.nan)
+    for i, r in enumerate(out.itertuples()):
+        mean, occ = _mean_ov_map(r, min_distance_cm, max_distance_cm)
+        ok = np.isfinite(mean) if mean is not None else None
+        if ok is None or not ok.any():
+            continue
+        p = occ[ok] / occ[ok].sum()
+        mean_rate = np.sum(p * mean[ok])
+        if mean_rate > 0:
+            ratio = mean[ok] / mean_rate
+            with np.errstate(divide="ignore", invalid="ignore"):
+                info[i] = np.nansum(p * ratio * np.log2(ratio))   # 0 log 0 = 0
+    mvl = np.full(len(out), np.nan)
+    for i, c in enumerate(out["bearing_curve"]):
+        if c is not None and np.isfinite(c).any():
+            mvl[i] = hd._mean_vector(c, np.deg2rad(-180 + (np.arange(len(c)) + 0.5) * 360 / len(c)))[0]
+    return out.assign(polar_info=info, bearing_mvl=mvl)
+
+
+def select_ov_cells(units, criterion="ov_cell_score", rank_by="polar_info", top=None, min_value=None,
+                    min_distance_cm=None, max_distance_cm=None):
+    """The units to pool in plot_ov_population, ranked: tested, passing `criterion` (a column of units, e.g.
+    "ov_cell_score", "ov_cell_not_place", "ov_cell_novel", "ov_cell_bayes_follow_corrected"; a boolean Series on
+    units' index; or None = every tested unit), with rank_by >= min_value, then the `top` highest by rank_by per
+    identity (None = all; experiments pooled). rank_by = a column of units (e.g. "ov_score", "z_ov") or one that
+    ov_tuning_sharpness adds ("polar_info", "bearing_mvl", "bearing_modulation"), computed over the distance limits.
+    Returns those rows with the sharpness columns."""
+    units = ov_tuning_sharpness(units, min_distance_cm, max_distance_cm)
+    keep = units["tested"].eq(True) & units[rank_by].notna()
+    if criterion is not None:
+        flag = units[criterion] if isinstance(criterion, str) else pd.Series(criterion, index=units.index)
+        keep &= flag.astype("boolean").fillna(False).astype(bool)
+    if min_value is not None:
+        keep &= units[rank_by] >= min_value
+    chosen = units[keep].sort_values(rank_by, ascending=False)
+    return chosen if top is None else chosen.groupby("identity", sort=False).head(top)
+
+
+def plot_ov_population(units, criterion="ov_cell_score", rank_by="polar_info", top=20, min_value=None,
+                       min_distance_cm=10, max_distance_cm=None, normalise="peak", fg=FG):
+    """Average object-centred tuning of the best-tuned units, per identity (select_ov_cells picks them, with the
+    same arguments). Top: distance x bearing map (radius = distance of the animal from the object centre; bearing
+    object -> animal, 0 = arena +x, counter-clockwise): the mean over units of each unit's mean map over positions
+    (each bin over the positions that sampled it for >= MIN_OCCUPANCY_S), each unit scaled by normalise ("peak": rate / its max,
+    "minmax", "z": (rate - its mean) / its sd over its bins, for contrast; or None: Hz); blank where fewer than half
+    of the units were sampled or closer than min_distance_cm.
+    Bottom: their bearing curves (thin, same scaling; with "z" the faint ring = each unit's mean) and the mean
+    (thick). Units are not rotated onto each other:
+    fields shared across units show as a hot spot, fields at different bearings as a ring. Units picked for sharp
+    tuning give a sharp average by construction; what it shows is where around the object the fields sit.
+    fg = colour of the axes, labels, titles and mean curve: FG (white) for a black background, e.g. "black" for a
+    white one (the figure background stays transparent)."""
+    chosen = select_ov_cells(units, criterion, rank_by, top, min_value, min_distance_cm, max_distance_cm)
+    identities = [i for i in IDENTITIES if i in set(units["identity"])]
+    fig, axes = plt.subplots(2, len(identities), figsize=(4.6 * len(identities), 9.0), squeeze=False,
+                             subplot_kw={"projection": "polar"})
+    label = {"peak": "rate / unit peak", "minmax": "rate, min–max per unit", "z": "rate z-score per unit",
+             None: "rate (Hz)"}[normalise]
+    for k, identity in enumerate(identities):
+        mine = chosen[chosen["identity"] == identity]
+        maps = [_mean_ov_map(r, min_distance_cm, max_distance_cm)[0] for r in mine.itertuples()]
+        maps = [_scaled(m, normalise) for m in maps if m is not None and np.isfinite(m).any()]
+        what = "every tested unit" if criterion is None else criterion if isinstance(criterion, str) else "selection"
+        axes[0, k].set_title(f"{identity}: {len(maps)} units, {what}\n"
+                             f"{'all' if top is None else f'top {top}'} by {rank_by}", fontsize=9)
+        axes[1, k].set_title("bearing curves and their mean", fontsize=9)
+        if not maps:
+            for ax in axes[:, k]:
+                ax.text(0.5, 0.5, "no units", ha="center", va="center", color=fg, transform=ax.transAxes)
+                ax.set_axis_off()
+            continue
+        maps = np.stack(maps)
+        n_sampled = np.isfinite(maps).sum(axis=0)
+        mean = np.where(n_sampled >= len(maps) / 2, np.nansum(maps, axis=0) / np.maximum(n_sampled, 1), np.nan)
+        n_d, n_a = mean.shape
+        ax = axes[0, k]
+        mesh = ax.pcolormesh(np.linspace(0, 2 * np.pi, n_a + 1), np.arange(n_d + 1) * DIST_BIN_CM, mean,
+                             cmap=POPULATION_CMAP, shading="flat", antialiased=False)   # no seams between bins
+        ax.set_ylim(0, (np.flatnonzero(np.isfinite(mean).any(axis=1)).max() + 1) * DIST_BIN_CM)
+        ax.yaxis.set_major_locator(plt.MaxNLocator(3))   # distance rings (cm)
+        ax.set_rlabel_position(67.5)
+        cb = fig.colorbar(mesh, ax=ax, fraction=0.04, pad=0.1)
+        cb.set_label(f"mean {label}", fontsize=8, color=fg)
+        cb.ax.tick_params(colors=fg)
+        cb.outline.set_edgecolor(fg)
+        ax = axes[1, k]
+        curves = np.stack([_scaled(np.asarray(c, dtype=float), normalise) for c in mine["bearing_curve"]])
+        theta = np.deg2rad(-180 + (np.arange(curves.shape[1]) + 0.5) * 360 / curves.shape[1])
+        closed = lambda c: np.r_[c, c[:1]]
+        for c in curves:
+            ax.plot(closed(theta), closed(c), color=SUMMARY_COLOURS[0], lw=0.8, alpha=0.35)
+        ax.plot(closed(theta), closed(np.nanmean(curves, axis=0)), color=fg, lw=2)
+        if normalise == "z":
+            ax.plot(closed(theta), np.zeros(len(theta) + 1), color=fg, lw=0.8, ls="--", alpha=0.6)   # unit mean
+        ax.yaxis.set_major_locator(plt.MaxNLocator(3))
+        for ax in axes[:, k]:
+            ax.set_xticks(np.deg2rad([0, 90, 180, 270]))
+            ax.set_xticklabels(["0", "90", "180", "270"], fontsize=7)
+            ax.tick_params(axis="y", labelsize=6)
+    for ax in axes.flat:
+        ax.title.set_color(fg)
+        ax.tick_params(colors=fg)
+        ax.spines["polar"].set_color(fg)
+    lo = f"{min_distance_cm:g}" if min_distance_cm else "0"
+    distance = "all distances" if not (min_distance_cm or max_distance_cm) else \
+        f"distance {lo}–{max_distance_cm:g} cm" if max_distance_cm else f"distance ≥ {lo} cm"
+    fig.suptitle(f"Mean object-centred tuning ({distance}; {label})\nbearing of the animal from the object, "
+                 f"0 = arena +x, CCW; radius = distance", fontsize=9, color=fg)
+    fig.tight_layout()
+    return fig
+
+
+def _filled(m, fill_cm, bin_cm=PLACE_BIN_CM):
+    """m (a room map over bin_cm bins) with its never-visited bins (NaN) set to the Gaussian-weighted mean
+    (sd fill_cm) of the visited bins around them, for display; visited bins are unchanged, and bins with too few
+    visited bins nearby stay NaN."""
+    visited = np.isfinite(m)
+    sd = fill_cm / bin_cm
+    weight = gaussian_filter(visited.astype(float), sd, mode="constant")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        around = gaussian_filter(np.where(visited, m, 0.0), sd, mode="constant") / weight
+    return np.where(visited, m, np.where(weight > 0.2, around, np.nan))
+
+
+def object_centred_map(ovd, identity, uid, radius_cm=60.0, bin_cm=1.0, smooth_cm=5.0,
+                       min_occupancy_s=MIN_OCCUPANCY_S, min_spikes=MIN_SPIKES):
+    """Cartesian object-centred rate map (Hz) of one unit for one identity, from the data cache (ovd =
+    load_ov_data(...)): the animal's position minus the object's (room axes: +x right, +y up; the object at 0, 0) in
+    every position where the unit has >= min_spikes (unit_epochs; each instance aligned on its own object), spike
+    counts and time summed over those positions, each smoothed (Gaussian, sd smooth_cm) and divided. Square grid of
+    bin_cm bins over +-radius_cm; NaN where the smoothed time is below min_occupancy_s per PLACE_BIN_CM x PLACE_BIN_CM
+    cm. Returns (map [y, x], bin centres), or (None, centres) if the unit has no such position."""
+    edges = np.arange(-radius_cm, radius_cm + bin_cm / 2, bin_cm)
+    centres = (edges[:-1] + edges[1:]) / 2
+    epochs = {p: e for p, e in unit_epochs(ovd, identity, uid, min_spikes).items() if p != EMPTY}
+    if not epochs:
+        return None, centres
+    return _rate_map(epochs.values(), edges, edges, smooth_cm, min_occupancy_s, origin=True), centres
+
+
+def _rate_map(epochs, x_edges, y_edges, smooth_cm, min_occupancy_s, origin=False, prior_s=0.0):
+    """Rate map (Hz, [y, x]) of epochs pooled: spike counts and time per bin summed over them, each smoothed
+    (Gaussian, sd smooth_cm) and divided; NaN where the smoothed time < min_occupancy_s per PLACE_BIN_CM x
+    PLACE_BIN_CM cm. origin=True: positions relative to each epoch's object_xy. prior_s > 0: prior_s (per PLACE_BIN_CM
+    x PLACE_BIN_CM cm) of pseudo-time at the mean rate is added to every bin, which pulls barely visited bins
+    towards the mean rate (no spurious peaks from a few spikes in little time) and leaves well-sampled bins as
+    they are."""
+    bin_cm = x_edges[1] - x_edges[0]
+    counts = np.zeros((len(y_edges) - 1, len(x_edges) - 1))
+    time_s = np.zeros_like(counts)
+    for e in epochs:
+        ctx = e.ctx
+        x0, y0 = e.object_xy if origin else (0.0, 0.0)
+        x, y = ctx.smoothed_x - x0, ctx.smoothed_y - y0
+        time_s += np.histogram2d(y, x, [y_edges, x_edges])[0] * (e.time_s / len(ctx.pos_t))
+        i = sps.match_spikes_to_position(e.spikes, ctx.pos_t)
+        counts += np.histogram2d(y[i], x[i], [y_edges, x_edges])[0]
+    sd, per_bin = smooth_cm / bin_cm, (bin_cm / PLACE_BIN_CM) ** 2
+    smoothed_time = gaussian_filter(time_s, sd, mode="constant")
+    prior = prior_s * per_bin
+    mean_rate = counts.sum() / time_s.sum() if time_s.sum() > 0 else 0.0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rate = (gaussian_filter(counts, sd, mode="constant") + mean_rate * prior) / (smoothed_time + prior)
+    return np.where(smoothed_time >= min_occupancy_s * per_bin, rate, np.nan)
+
+
+def _overlay_layer(m, inside, baseline, floor, fill_cm, bin_cm):
+    """One unit's map for an overlay: scaled from its baseline ("median" within `inside`, or 0 Hz) to its peak there,
+    unsampled bins filled (fill_cm), then (m - floor) / (1 - floor) clipped to 0..1; NaN outside `inside`."""
+    low = np.nanmedian(m[inside]) if baseline == "median" else 0.0
+    m = (np.where(inside, m, np.nan) - low) / (np.nanmax(m[inside]) - low)
+    m = m if fill_cm is None else np.where(inside, _filled(m, fill_cm, bin_cm), np.nan)
+    return np.clip((m - floor) / (1 - floor), 0, 1)
+
+
+def _overlay_image(layers, rgb, inside):
+    """RGBA image of stacked overlay layers: each bin in the colour of the unit with the highest value there,
+    opacity = that value; grey where no unit has data, transparent outside `inside`."""
+    sampled = np.isfinite(layers).any(axis=0)
+    value = np.where(np.isfinite(layers), layers, -1)
+    image = np.dstack([rgb[value.argmax(axis=0)], np.clip(value.max(axis=0), 0, 1)])
+    image[~sampled] = (0.5, 0.5, 0.5, 0.35)
+    image[~inside] = 0
+    return image
+
+
+def _overlay_legend(fig, ovd, uids, rgb, fg, extra=None, ncol=None):
+    shank = dict(zip(ovd.units["uid"], ovd.units["electrode_group"])) if "electrode_group" in ovd.units else {}
+    labels = [f"uid {u}" + (f" ({shank[u]}" + (f", {extra[u]}" if extra else "") + ")" if u in shank else "")
+              for u in uids]
+    fig.legend([plt.Rectangle((0, 0), 1, 1, color=c) for c in rgb], labels, loc="lower center",
+               ncol=ncol or len(uids), frameon=False, fontsize=9, labelcolor=fg)
+
+
+def _scale_bar(ax, x_right, y, scale_cm, fg):
+    ax.plot([x_right - scale_cm, x_right], [y, y], color=fg, lw=2, solid_capstyle="butt")
+    ax.text(x_right - scale_cm / 2, y - 2, f"{scale_cm:g} cm", ha="center", va="top", fontsize=8, color=fg)
+
+
+def _unit_rgb(uids, colours):
+    uids = list(dict.fromkeys(uids))   # a repeated uid once
+    if len(uids) > len(colours):
+        raise ValueError(f"{len(uids)} units but {len(colours)} colours: pass more colours or fewer units")
+    return uids, np.array([to_rgb(c) for c in colours[:len(uids)]])
+
+
+def condition_rate_map(ovd, condition, uid, bin_cm=2.0, smooth_cm=6.0, min_occupancy_s=MIN_OCCUPANCY_S, prior_s=0.0):
+    """Room rate map (Hz, [y, x]) of one unit in one condition ("Shelter 1", "Object 2", ... or "empty"), from the
+    data cache (ovd = load_ov_data(...)): its moving frames in every instance of that condition within its recorded
+    time (instances aligned on their mean object location, a shift of a few cm), as _rate_map over the arena square
+    in bin_cm bins. Returns (map, x centres, y centres, n spikes, object_xy), or None if the unit was not recorded
+    there. No minimum spike count: check n spikes."""
+    keys = [k for k, d in ovd.data.items()
+            if (d["position"] == EMPTY if condition == EMPTY else d["landmark"] == condition)]
+    if not keys:
+        raise ValueError(f"no periods of {condition!r}; conditions: "
+                         f"{sorted({d['landmark'] for d in ovd.data.values()})}")
+    (cx, cy), rad = ovd.arena_centre, ovd.arena_radius
+    e = _unit_epoch(ovd.data, keys, uid, ((cx, cy), rad))
+    if e is None:
+        return None
+    n = int(np.ceil(2 * rad / bin_cm))
+    x_edges, y_edges = cx - rad + np.arange(n + 1) * bin_cm, cy - rad + np.arange(n + 1) * bin_cm
+    m = _rate_map([e], x_edges, y_edges, smooth_cm, min_occupancy_s, prior_s=prior_s)
+    return m, (x_edges[:-1] + x_edges[1:]) / 2, (y_edges[:-1] + y_edges[1:]) / 2, len(e.spikes), e.object_xy
+
+
+def plot_condition_overlay(ovd, uids, condition="Shelter 1", bin_cm=1.0, smooth_cm=6.0, min_occupancy_s=0.05,
+                           prior_s=0.5, floor=0.5, baseline="median", fill_cm=5.0, colours=UNIT_COLOURS,
+                           show_landmark=True, scale_cm=20, fg=FG):
+    """Chosen units' room rate maps in one condition, overlaid in the arena, for one experiment (ovd =
+    load_ov_data(...)): condition_rate_map per unit (bins with smoothed time < min_occupancy_s per 5 x 5 cm left
+    out; a condition lasts ~15-50 min, and the OV analysis' MIN_OCCUPANCY_S = 0.5 s would leave most of the arena
+    out, so instead prior_s of pseudo-time at the unit's mean rate is added to every bin: barely visited bins are
+    pulled towards the mean instead of giving spurious peaks next to unvisited patches; 0 = off),
+    scaled from its baseline in the arena ("median": its median rate, so a unit firing everywhere shows only what
+    rises above that; None: 0 Hz) to its peak, unsampled bins filled (fill_cm), not drawn below `floor` of the way
+    from baseline to peak; each bin in the colour of the unit highest there (fixed by its place in `uids`), opacity =
+    its value; grey = no unit has data. The legend gives each
+    unit's spikes in the condition (the OV analysis needs >= MIN_SPIKES: fewer = a noisy map). show_landmark: x at
+    the landmark. fg = colour of the wall, landmark, scale bar, legend and title (FG = white for a black background,
+    e.g. "black" for a white one)."""
+    uids, rgb = _unit_rgb(uids, colours)
+    layers, n_spikes, missing, landmark, grid = [], {}, [], None, None
+    for uid in uids:
+        out = condition_rate_map(ovd, condition, uid, bin_cm, smooth_cm, min_occupancy_s, prior_s)
+        if out is None or not np.isfinite(out[0]).any():
+            missing.append(uid)
+            layers.append(None)
+            continue
+        m, xc, yc, n_spikes[uid], landmark = out
+        grid = (xc, yc)
+        xx, yy = np.meshgrid(xc, yc)
+        inside = np.hypot(xx - ovd.arena_centre[0], yy - ovd.arena_centre[1]) <= ovd.arena_radius
+        layers.append(_overlay_layer(m, inside, baseline, floor, fill_cm, bin_cm))
+    if grid is None:
+        raise ValueError(f"none of {uids} was recorded in {condition}")
+    layers = np.stack([np.full(inside.shape, np.nan) if l is None else l for l in layers])
+    (cx, cy), rad = ovd.arena_centre, ovd.arena_radius
+    fig, ax = plt.subplots(figsize=(5.4, 6.0))
+    half = bin_cm / 2
+    ax.imshow(_overlay_image(layers, rgb, inside), origin="lower", interpolation="nearest",
+              extent=(grid[0][0] - half, grid[0][-1] + half, grid[1][0] - half, grid[1][-1] + half))
+    ax.add_patch(plt.Circle((cx, cy), rad, fill=False, color=fg, lw=1, zorder=3))
+    if show_landmark and landmark is not None and np.isfinite(landmark).all():
+        ax.plot(*landmark, marker="x", color=fg, ms=9, mew=2, zorder=4)
+    _scale_bar(ax, cx + rad, cy - rad - 6, scale_cm, fg)
+    ax.set_xlim(cx - rad - 3, cx + rad + 3)
+    ax.set_ylim(cy - rad - 14, cy + rad + 3)
+    ax.set_aspect("equal")
+    ax.set_axis_off()
+    ax.set_title(f"{getattr(ovd, 'experiment', '')} · {condition}"
+                 + (f"\n(not recorded: {', '.join(map(str, missing))})" if missing else ""), fontsize=10, color=fg)
+    _overlay_legend(fig, ovd, uids, rgb, fg, {u: f"{n_spikes[u]} spikes" for u in n_spikes} | {u: "—" for u in missing},
+                    ncol=1)
+    fig.tight_layout(rect=(0, 0.04 * len(uids), 1, 1))
+    return fig
+
+
+def plot_ov_overlay(ovd, uids, identities=IDENTITIES, radius_cm=60.0, bin_cm=1.0, smooth_cm=5.0, floor=0.5,
+                    baseline="median", fill_cm=5.0, colours=UNIT_COLOURS, scale_cm=20, fg=FG):
+    """Chosen units' object-centred fields overlaid, one panel per identity (Shelter-centred, Object-centred), for
+    one experiment (ovd = load_ov_data(...)). Each unit's object_centred_map (positions pooled, each aligned on its
+    own object; room axes, the object = x at the centre) is scaled from its baseline within radius_cm ("median": its
+    median rate there, so a unit firing everywhere shows only what rises above that; None: 0 Hz) to its peak there,
+    its unsampled bins filled from their neighbours (fill_cm; None = not filled), then (map - floor) / (1 - floor):
+    below `floor` of the way from baseline to peak it is not drawn. Each bin shows the unit with the highest value
+    there, in that unit's colour (fixed by its place in `uids`), its opacity = that value; grey = no unit sampled.
+    A unit not recorded with >= MIN_SPIKES in
+    any position of an identity is left out of that panel (named in its title). The circle is radius_cm around the
+    object (not a wall: the walls were 55-145 cm from the objects, depending on the position); bar = scale_cm.
+    fg = colour of the circle, object, scale bar, legend and titles: FG (white) for a black background, e.g. "black"
+    for a white one (the figure background stays transparent)."""
+    uids, rgb = _unit_rgb(uids, colours)
+    fig, axes = plt.subplots(1, len(identities), figsize=(4.6 * len(identities), 5.2), squeeze=False)
+    for ax, identity in zip(axes[0], identities):
+        layers, missing = [], []
+        for uid in uids:
+            m, centres = object_centred_map(ovd, identity, uid, radius_cm, bin_cm, smooth_cm)
+            xx, yy = np.meshgrid(centres, centres)
+            inside = np.hypot(xx, yy) <= radius_cm
+            if m is None or not np.isfinite(m[inside]).any():
+                missing.append(uid)
+                layers.append(np.full(xx.shape, np.nan))
+                continue
+            layers.append(_overlay_layer(m, inside, baseline, floor, fill_cm, bin_cm))
+        ax.imshow(_overlay_image(np.stack(layers), rgb, inside), origin="lower",
+                  extent=(-radius_cm, radius_cm, -radius_cm, radius_cm), interpolation="nearest")
+        ax.add_patch(plt.Circle((0, 0), radius_cm, fill=False, color=fg, lw=0.8, zorder=3))
+        ax.plot(0, 0, marker="x", color=fg, ms=8, mew=1.8, zorder=4)
+        _scale_bar(ax, radius_cm, -radius_cm - 6, scale_cm, fg)
+        ax.set_xlim(-radius_cm - 2, radius_cm + 2)
+        ax.set_ylim(-radius_cm - 14, radius_cm + 2)
+        ax.set_aspect("equal")
+        ax.set_axis_off()
+        ax.set_title(f"{identity}-centred" + (f"\n(not recorded: {', '.join(map(str, missing))})" if missing else ""),
+                     fontsize=10, color=fg)
+    _overlay_legend(fig, ovd, uids, rgb, fg)
+    fig.suptitle(getattr(ovd, "experiment", ""), fontsize=9, color=fg)
+    fig.tight_layout(rect=(0, 0.06, 1, 0.97))
     return fig
 
 

@@ -31,10 +31,12 @@ Test     Tuning curves (BINS bins over 0..2pi): each spike goes to its closest a
          MIN_SHIFT_S, N_SHUFFLES times, which keeps its firing statistics and the behaviour but breaks their
          alignment; the same occupancy gives the null MI and r. p_mi = (1 + #null >= observed) / (1 + N_SHUFFLES),
          p_mvl the same for r.
-         hd_cell = p_mi < ALPHA, among units with >= MIN_TIME_S analysed and >= MIN_SPIKES spikes in it.
-         Also reported: r (mvl) with p_mvl, preferred direction (theta), peak rate (smoothed) and stability_r (Pearson r of the smoothed
-         curves of the first and second half of the analysed frames). Add criteria on these if you want stricter
-         HD cells (e.g. p_mvl < ALPHA and stability_r > 0.5).
+         hd_cell (is_hd_cell) = p_mvl < ALPHA: r above the (1 - ALPHA) quantile of its own shuffles, among units
+         with >= MIN_TIME_S analysed and >= MIN_SPIKES spikes in it. The MI test (mi_bits_per_spike, p_mi) is
+         stored but not part of it. Also reported: preferred direction (theta), peak rate (smoothed) and
+         stability_r (Pearson r of the smoothed curves of the first and second half of the analysed frames). Add
+         criteria on these if you want stricter HD cells (e.g. mvl > 0.15 and stability_r > 0.5).
+         Cached results are relabelled with the current is_hd_cell when they load.
 Coverage min_bin_s (time facing the least visited bin) and occupancy_mvl (how unevenly directions were sampled, 0 =
          evenly) over each tested unit's analysed time, to drop poorly or unevenly sampled periods.
 Head direction: Kinematics head_direction (ear axis; deg, 0 = arena +x, counter-clockwise), frames with
@@ -63,9 +65,11 @@ import numpy as np
 import pandas as pd
 import pynapple as nap
 import xarray as xr
+from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import gaussian_filter1d
+from scipy.signal import find_peaks
 
-from behavioural_functions.escape_stats import FG
+from behavioural_functions.escape_stats import FG, LIGHT_COLOURS
 from behavioural_functions.exploration_patterns import _db, landmark_periods
 from utils.dj_queries import (experiment_end, kinematics_between, merge_windows, spikes_in_windows, to_seconds,
                               unit_labels)
@@ -77,7 +81,7 @@ MIN_TIME_S = 900.0         # min analysed time (valid head direction while track
 MIN_SPIKES = 100           # min spikes in that time
 N_SHUFFLES = 200          # circular shifts per unit
 MIN_SHIFT_S = 20.0         # shifts at least this long (and at most T - this), so the null breaks the HD alignment
-ALPHA = 0.01               # hd_cell: p_mi below this (observed MI above the 99th percentile of its shuffles)
+ALPHA = 0.01               # hd_cell: p_mvl below this (observed r above the 99th percentile of its shuffles)
 THROUGHOUT = 0.99          # tracked_throughout: tracked for at least this fraction of the epoch
 SMOOTH_SIGMA = 2           # bins, circular smoothing for plots, peak rate and stability only
 UID_FACTOR = 100000        # uid = insertion_number * UID_FACTOR + global_unit
@@ -342,6 +346,22 @@ def analysis_epoch(session, periods=None, light=None, min_speed=None, restrict=N
     return table, epoch, epoch.intersect(_frame_intervals(s.frames["t"].values, mask, s.dt))
 
 
+def is_hd_cell(units, alpha=ALPHA):
+    """The hd_cell flag: tested and mean vector length r significantly above its own shuffles (p_mvl < alpha)."""
+    return units["tested"].eq(True) & (units["p_mvl"] < alpha)
+
+
+def _relabel(cache, keys):
+    """Cached results with hd_cell (and the summary's hd_cells count per `keys`) from the current is_hd_cell."""
+    units, summary = cache["units"], cache["summary"]
+    if not len(units):
+        return cache
+    units = units.assign(hd_cell=is_hd_cell(units))
+    counts = units.groupby(keys, dropna=False)["hd_cell"].sum().rename("hd_cells")
+    summary = summary.drop(columns="hd_cells").join(counts, on=keys).astype({"hd_cells": "Int64"})
+    return {**cache, "units": units, "summary": summary}
+
+
 def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_shuffles=N_SHUFFLES, alpha=ALPHA,
               min_time_s=MIN_TIME_S, min_spikes=MIN_SPIKES, restrict=None, seed=0, verbose=True):
     """Head-direction tuning and significance of every loaded unit over the selected periods (default: all loaded).
@@ -417,7 +437,7 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
     units = pd.DataFrame(list(rows.values())).set_index("uid").reindex(columns=RESULT_COLUMNS)  # all, if none tested
     units = s.units[ID_COLUMNS].join(units).reset_index()
     units["tracked_throughout"] = units["tracked_fraction"] >= THROUGHOUT
-    units["hd_cell"] = units["tested"] & (units["p_mi"] < alpha)
+    units["hd_cell"] = is_hd_cell(units, alpha)
     summary = pd.Series({
         "experiment": s.experiment, "periods": _describe(table), "light": light or "all", "min_speed": min_speed,
         "epoch_h": epoch_s / 3600, "ephys_h": epoch.intersect(s.ephys_ep).tot_length() / 3600,
@@ -429,7 +449,7 @@ def hd_tuning(session, periods=None, light=None, min_speed=None, bins=BINS, n_sh
         print(f"{summary['periods']} ({summary['light']}): {summary['epoch_h']:.2f} h, ephys {summary['ephys_h']:.2f} h, "
               f"valid HD {summary['analysed_h']:.2f} h | {summary['units']} units: {summary['tracked_any']} tracked at "
               f"some point, {summary['tracked_throughout']} throughout (>= {THROUGHOUT:.0%}), {summary['tested']} "
-              f"tested, {summary['hd_cells']} HD cells (p_mi < {alpha})")
+              f"tested, {summary['hd_cells']} HD cells (p_mvl < {alpha})")
     tuning_curves = xr.concat(curves, dim="unit") if curves else None
     return SimpleNamespace(summary=summary, units=units, tuning_curves=tuning_curves, occupancy_s=occupancy_s,
                            null_mi=null_mi, epoch=epoch, analysis_ep=analysis_ep, periods=table, centres=centres)
@@ -527,6 +547,7 @@ def whole_tuning(experiments, lights=LIGHTS, min_speed=None, n_shuffles=N_SHUFFL
             if verbose:
                 print(f"{exp}: done in {(time.time() - t0) / 60:.1f} min, saved -> {path}")
             del sess
+        cache = _relabel(cache, ["experiment", "scope", "block_start", "light"])
         units.append(cache["units"])
         summary.append(cache["summary"])
     keep = lambda frames: [d for d in frames if len(d)] or [pd.DataFrame()]  # noqa: E731
@@ -639,6 +660,7 @@ def transition_tuning(experiments, transitions=None, lights=LIGHTS, min_speed=No
             if verbose:
                 print(f"  {lm} #{inst} done in {(time.time() - t0) / 60:.1f} min, saved")
             del sess
+        cache = _relabel(cache, ["experiment", "landmark", "instance", "light"])
         units.append(cache["units"])
         summary.append(cache["summary"])
     keep = lambda frames: [d for d in frames if len(d)] or [pd.DataFrame()]
@@ -650,7 +672,7 @@ def transition_changes(units, transitions, is_hd=None, max_shift_deg=MAX_SHIFT_D
     one of them. outcome: "kept" (HD in both, preferred directions within max_shift_deg), "shifted" (HD in both,
     further apart), "gained" (untuned -> HD) or "lost" (HD -> untuned); delta_deg = preferred direction of B - A
     (-180..180, NaN unless HD in both). is_hd(units) -> boolean Series picks the HD cells (default: the hd_cell
-    column, p_mi < ALPHA); units = transition_tuning(...)[0]."""
+    column, p_mvl < ALPHA); units = transition_tuning(...)[0]."""
     u = units.copy()
     u["hd"] = (is_hd(u) if is_hd is not None else u["hd_cell"]).eq(True) & u["tested"].eq(True)
     cols = ["experiment", "landmark", "instance", "light", "uid", "tested", "hd", "preferred_deg"]
@@ -726,6 +748,287 @@ def plot_tuning_curves(results, units=None, n=20, sigma=SMOOTH_SIGMA, ncol=5):
     if len(results) > 1:
         axes.ravel()[0].legend(fontsize=7, loc="lower left", bbox_to_anchor=(-0.3, -0.35))
     fig.tight_layout()
+    return fig
+
+
+def _whole_rows(units, keys, lights):
+    """whole_tuning rows (scope "whole") of keys [(experiment, uid), ...] x lights, indexed by (experiment, uid, light)."""
+    w = units[units["scope"] == "whole"].set_index(["experiment", "uid", "light"]).sort_index()
+    return w[w.index.isin([(e, u, light) for e, u in keys for light in lights])]
+
+
+def _unit_name(experiment, row):
+    date = re.search(r"\d{4}-(\d{2}-\d{2})", experiment)
+    return f"{date.group(1) if date else experiment} · {row['electrode_group']} · unit {row['global_unit']}"
+
+
+def plot_whole_tuning(units, keys, lights=LIGHTS, ncol=5):
+    """Polar tuning curves (Hz per bin, unsmoothed) over the whole recording of `keys` [(experiment, uid), ...]
+    (units = whole_tuning(...)[0]), each light condition overlaid; the all-time statistics in the title, dashed =
+    preferred direction. 0 deg = arena +x, CCW."""
+    w = _whole_rows(units, keys, lights)
+    colours = {"all": FG, **LIGHT_COLOURS}
+    ncol = min(ncol, len(keys))
+    nrow = int(np.ceil(len(keys) / ncol))
+    fig, axes = plt.subplots(nrow, ncol, subplot_kw={"projection": "polar"}, figsize=(3.4 * ncol, 3.9 * nrow),
+                             squeeze=False)
+    for ax, (exp, uid) in zip(axes.ravel(), keys):
+        for light in lights:
+            if (exp, uid, light) not in w.index or not isinstance(w.loc[(exp, uid, light), "tuning_curve"], np.ndarray):
+                continue
+            row = w.loc[(exp, uid, light)]
+            c = row["tuning_curve"]
+            a = (np.arange(len(c)) + 0.5) * 2 * np.pi / len(c)
+            ax.plot(np.r_[a, a[0]], np.r_[c, c[0]], color=colours.get(light, FG), lw=2 if light == "all" else 1.2,
+                    label=f"{light} (R {row['mvl']:.2f})")
+        u = w.loc[(exp, uid, "all")]
+        if isinstance(u["tuning_curve"], np.ndarray):
+            p = np.deg2rad(u["preferred_deg"])
+            ax.plot([p, p], [0, np.nanmax(u["tuning_curve"])], color=FG, lw=1, ls="--")
+        ax.set_title(f"{_unit_name(exp, u)}\nR {u['mvl']:.2f} (p {u['p_mvl']:.3f}) · MI {u['mi_bits_per_spike']:.2f} b/spk\n"
+                     f"{u['preferred_deg']:.0f}° · stability {u['stability_r']:.2f} · {u['analysed_s'] / 3600:.1f} h",
+                     fontsize=8)
+        ax.set_xticks(np.deg2rad([0, 90, 180, 270]))
+        ax.set_xticklabels(["0", "90", "180", "270"], fontsize=7)
+        ax.yaxis.set_major_locator(plt.MaxNLocator(3))   # Hz rings
+        ax.set_rlabel_position(67.5)
+        ax.tick_params(axis="y", labelsize=6)
+        ax.legend(fontsize=6, loc="lower left", bbox_to_anchor=(-0.25, -0.3), frameon=False)
+    for ax in axes.ravel()[len(keys):]:
+        ax.set_visible(False)
+    fig.tight_layout()
+    return fig
+
+
+WHOLE_METRICS = {"mvl": "mean vector length R", "mi_bits_per_spike": "MI (bits/spike)", "stability_r": "stability r",
+                 "peak_rate_hz": "peak rate (Hz)"}
+
+
+def plot_whole_stats(units, keys, metrics=WHOLE_METRICS, lights=LIGHTS):
+    """Grouped bars of `metrics` {column: label} per unit of `keys` [(experiment, uid), ...] and light condition over
+    the whole recording (units = whole_tuning(...)[0]); missing bars = not tested in that light condition."""
+    w = _whole_rows(units, keys, lights)
+    colours = {"all": FG, **LIGHT_COLOURS}
+    fig, axes = plt.subplots(1, len(metrics), figsize=(3.2 * len(metrics), 3.6), squeeze=False)
+    step = 0.8 / len(lights)
+    offs = (np.arange(len(lights)) - (len(lights) - 1) / 2) * step
+    names = [_unit_name(e, w.loc[(e, u, "all")]).replace(" · ", "\n", 1) for e, u in keys]
+    for ax, (col, label) in zip(axes[0], metrics.items()):
+        for off, light in zip(offs, lights):
+            y = [w.loc[(e, u, light), col] if (e, u, light) in w.index and w.loc[(e, u, light), "tested"] else np.nan
+                 for e, u in keys]
+            ax.bar(np.arange(len(keys)) + off, y, width=step * 0.9, color=colours.get(light, FG), label=light)
+        ax.set_xticks(np.arange(len(keys)), names, fontsize=6, rotation=90)
+        ax.set_title(label, fontsize=9)
+    axes[0, 0].legend(frameon=False, fontsize=7)
+    fig.tight_layout()
+    return fig
+
+
+def second_peak_ratio(curve):
+    """How strong a circular tuning curve's second peak is: the prominence of its second most prominent peak (how
+    far it rises above the dip separating it from a higher peak) as a fraction of the main peak's height above the
+    curve's minimum (0 = one peak, 1 = two equal, well separated peaks). Prominence, not height, so wiggles on the
+    flank of the main peak and a shallow one-bin dip in a broad peak barely count."""
+    c = np.nan_to_num(np.asarray(curve, dtype=float))
+    n = len(c)
+    peaks, props = find_peaks(np.tile(c, 3), prominence=0)   # tiled: the curve is circular
+    prominence = np.sort(props["prominences"][(peaks >= n) & (peaks < 2 * n)])
+    height = c.max() - c.min()
+    return float(prominence[-2] / height) if len(prominence) > 1 and height > 0 else 0.0
+
+
+def select_hd_cells(units, criterion="hd_cell", rank_by="mvl", top=None, min_value=None, light="all",
+                    max_second_peak=None):
+    """The units to pool in plot_hd_population / plot_hd_conditions, ranked: rows in `light` (and, for
+    whole_tuning rows, over the whole recording: scope "whole") that are tested and have a tuning curve, passing
+    `criterion` (a column, e.g. "hd_cell"; a boolean Series on units' index, e.g. the notebook's
+    is_hd_whole(units); or None = every tested unit), with rank_by >= min_value and, if max_second_peak is given,
+    one prevalent peak (second_peak_ratio <= max_second_peak, e.g. 0.5 = any second peak at most half as prominent
+    as the main one is high), then the `top` highest by rank_by (None = all; experiments pooled). rank_by = any
+    numeric column, e.g. "mvl", "mi_bits_per_spike", "stability_r", "peak_rate_hz", "second_peak_ratio". Returns
+    those rows with second_peak_ratio."""
+    has_curve = units["tuning_curve"].map(lambda c: isinstance(c, np.ndarray))
+    units = units.assign(second_peak_ratio=[second_peak_ratio(c) if ok else np.nan
+                                            for c, ok in zip(units["tuning_curve"], has_curve)])
+    keep = units["light"].eq(light) & units["tested"].eq(True) & units[rank_by].notna() & has_curve
+    if "scope" in units:
+        keep &= units["scope"].eq("whole")
+    if criterion is not None:
+        flag = units[criterion] if isinstance(criterion, str) else pd.Series(criterion, index=units.index)
+        keep &= flag.astype("boolean").fillna(False).astype(bool)
+    if min_value is not None:
+        keep &= units[rank_by] >= min_value
+    if max_second_peak is not None:
+        keep &= units["second_peak_ratio"] <= max_second_peak
+    chosen = units[keep].sort_values(rank_by, ascending=False)
+    return chosen if top is None else chosen.head(top)
+
+
+def condition_tuning(units, is_hd=is_hd_cell, by="identity", light="all"):
+    """Each unit's tuning per landmark condition, from per-period rows (units = transition_tuning(...)[0]) in
+    `light`: condition = the landmark's identity ("Shelter" / "Object", by="identity") or the landmark itself
+    ("Shelter 1", by="landmark"). A unit counts in a condition over the periods it was tested in there, so it needn't
+    be recorded for the whole session. One row per experiment x condition x uid (IDs, light, tested):
+    tuning_curve = its period curves pooled exactly (rate x time summed over the periods / their time: as if they
+    were analysed together), occupancy_s, analysed_s and n_spikes summed, mean_rate_hz, peak_rate_hz, and mvl /
+    preferred_deg of the pooled curve (no shuffle test of its own: use the per-period ones); n_periods (tested),
+    n_hd (HD cells there by is_hd, e.g. the notebook's is_hd), hd_frac, hd_all, hd_any and hd_cell = hd_all (the
+    default criterion of select_hd_cells); pref_consistency = mean resultant length of the per-period preferred
+    directions (1 = the same in every period; low = the pooled curve mixes directions and can look blurred or
+    two-peaked). For select_hd_cells / plot_hd_conditions."""
+    u = units[units["light"].eq(light) & units["tested"].eq(True)]
+    u = u[u["tuning_curve"].map(lambda c: isinstance(c, np.ndarray))].copy()
+    u["hd"] = is_hd(u).eq(True).to_numpy()
+    u["condition"] = u["landmark"].str.split().str[0] if by == "identity" else u["landmark"]
+    ids = [c for c in ("subject", "insertion_number", "electrode_group", "global_unit", "label") if c in u]
+    rows = []
+    for (exp, condition, uid), g in u.groupby(["experiment", "condition", "uid"], sort=False):
+        occ = np.stack(g["occupancy_s"].to_numpy()).astype(float)
+        time_per_bin = occ.sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            curve = np.nansum(np.stack(g["tuning_curve"].to_numpy()).astype(float) * occ, axis=0) / time_per_bin
+        r, theta = _mean_vector(curve, (np.arange(len(curve)) + 0.5) * 2 * np.pi / len(curve))
+        pref = np.deg2rad(g["preferred_deg"].to_numpy(dtype=float))
+        n_hd = int(g["hd"].sum())
+        rows.append({"experiment": exp, "condition": condition, "uid": uid, **g.iloc[0][ids].to_dict(),
+                     "light": light, "tested": True, "n_periods": len(g), "n_hd": n_hd, "hd_frac": n_hd / len(g),
+                     "hd_all": n_hd == len(g), "hd_any": n_hd > 0, "hd_cell": n_hd == len(g),
+                     "pref_consistency": float(np.hypot(np.cos(pref).mean(), np.sin(pref).mean())),
+                     "analysed_s": float(g["analysed_s"].sum()), "n_spikes": int(g["n_spikes"].sum()),
+                     "mean_rate_hz": float(g["n_spikes"].sum() / g["analysed_s"].sum()),
+                     "peak_rate_hz": float(np.nanmax(curve)), "mvl": float(r), "preferred_deg": float(theta),
+                     "tuning_curve": curve, "occupancy_s": time_per_bin})
+    return pd.DataFrame(rows)
+
+
+def _scaled(curve, normalise):
+    """curve / its max ("peak"), (curve - min) / (max - min) ("minmax"), (curve - mean) / sd ("z") or curve (None)."""
+    if normalise is None:
+        return curve
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if normalise == "z":
+            return (curve - np.nanmean(curve)) / np.nanstd(curve)
+        top, bottom = np.nanmax(curve), np.nanmin(curve)
+        return (curve - bottom) / (top - bottom) if normalise == "minmax" else curve / top
+
+
+POPULATION_COLOUR = "#00479e"   # single units in plot_hd_population (the OV-cell blue, ov_cells.SUMMARY_COLOURS)
+ROSE_BINS = 12                  # preferred-direction histogram: 30 deg bins whatever the curves' binning
+
+
+def _round(values, x, period, upsample):
+    """(points, values) to draw a circular curve, measured at x (one period), round: a shape-preserving cubic
+    through the measured values (PCHIP: no overshoot, so no peak above the data and no dip below 0), wrapped round
+    the circle, at `upsample` points per bin over [x[0], x[0] + period]. upsample <= 1: the measured points, closed."""
+    if not upsample or upsample <= 1:
+        return np.r_[x, x[0] + period], np.r_[values, values[:1]]
+    at = np.linspace(x[0], x[0] + period, len(x) * int(upsample) + 1)
+    return at, PchipInterpolator(np.r_[x - period, x, x + period], np.tile(values, 3))(at)
+
+
+NORMALISE_LABELS = {"peak": "rate / unit peak", "minmax": "rate, min–max per unit", "z": "rate z-score per unit",
+                    None: "rate (Hz)"}
+
+
+def _population_row(fig, n_rows, row, chosen, title, normalise, sigma, upsample, fg):
+    """The three panels of plot_hd_population for the units `chosen`, in row `row` of n_rows."""
+    axes = [fig.add_subplot(n_rows, 3, 3 * row + 1, projection="polar"), fig.add_subplot(n_rows, 3, 3 * row + 2),
+            fig.add_subplot(n_rows, 3, 3 * row + 3, projection="polar")]
+    if not len(chosen):
+        axes[0].set_title(f"{title}tuning curves", fontsize=9, color=fg)
+        for ax in axes:
+            ax.text(0.5, 0.5, "no units", ha="center", va="center", color=fg, transform=ax.transAxes)
+            ax.set_axis_off()
+        return
+    label = NORMALISE_LABELS[normalise]
+    curves = np.stack([_scaled(c if sigma is None else _smooth(c, sigma), normalise) for c in chosen["tuning_curve"]])
+    n = curves.shape[1]
+    angles = (np.arange(n) + 0.5) * 2 * np.pi / n
+
+    ax = axes[0]
+    for c in curves:
+        ax.plot(*_round(c, angles, 2 * np.pi, upsample), color=POPULATION_COLOUR, lw=0.9, alpha=0.7)
+    ax.set_title(f"{title}tuning curves ({len(chosen)} units)", fontsize=9, color=fg)
+
+    ax = axes[1]
+    peaks = np.nanargmax(curves, axis=1)
+    aligned = np.stack([np.roll(c, n // 2 - p) for c, p in zip(curves, peaks)])   # peak bin in the middle
+    relative = (np.arange(n) - n // 2) * 360 / n                                  # -180 .. 180 - one bin
+    for c in aligned:
+        ax.plot(*_round(c, relative, 360, upsample), color=POPULATION_COLOUR, lw=0.9, alpha=0.7)
+    ax.plot(*_round(np.nanmean(aligned, axis=0), relative, 360, upsample), color=fg, lw=2)
+    if normalise == "z":
+        ax.axhline(0, color=fg, lw=0.6, alpha=0.4)   # each unit's mean
+    ax.set_xticks([-180, -90, 0, 90, 180])
+    ax.set_xlabel("direction relative to the unit's peak bin (°)", color=fg)
+    ax.set_ylabel(label, color=fg)
+    ax.set_title("aligned on each unit's peak", fontsize=9, color=fg)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(fg)
+
+    ax = axes[2]
+    counts, edges = np.histogram(chosen["preferred_deg"] % 360, bins=ROSE_BINS, range=(0, 360))
+    ax.bar(np.deg2rad(edges[:-1]), counts, width=2 * np.pi / ROSE_BINS, align="edge", color=POPULATION_COLOUR,
+           edgecolor=fg, lw=0.5)
+    ax.yaxis.set_major_locator(plt.MaxNLocator(3, integer=True))
+    ax.set_title("preferred directions (units)", fontsize=9, color=fg)
+
+    for ax in axes[::2]:
+        ax.set_xticks(np.deg2rad([0, 90, 180, 270]))
+        ax.set_xticklabels(["0", "90", "180", "270"], fontsize=7)
+        ax.set_rlabel_position(67.5)
+        ax.spines["polar"].set_color(fg)
+    axes[0].yaxis.set_major_locator(plt.MaxNLocator(3))
+    for ax in axes:
+        ax.tick_params(colors=fg, labelsize=7)
+
+
+def _selection_text(criterion, top, rank_by, max_second_peak):
+    what = "every tested unit" if criterion is None else criterion if isinstance(criterion, str) else "selection"
+    if max_second_peak is not None:
+        what += f", second peak <= {max_second_peak:g} of the main"
+    return f"{what}; {'all' if top is None else f'top {top}'} by {rank_by}"
+
+
+def plot_hd_population(units, criterion="hd_cell", rank_by="mvl", top=20, min_value=None, light="all",
+                       max_second_peak=None, normalise="peak", sigma=None, upsample=10, fg=FG):
+    """Summary of the best-tuned HD cells over the whole recording (units = whole_tuning(...)[0]; select_hd_cells
+    picks them, with the same arguments; max_second_peak keeps cells with one prevalent peak). Left: their tuning
+    curves overlaid (0 = arena +x, counter-clockwise), each scaled by normalise ("peak": rate / its max, "minmax",
+    "z": (rate - its mean) / its sd, or None: Hz). Middle: the same curves rotated so each unit's peak bin is at 0,
+    and their mean (thick; the shared tuning shape; aligning on the peak lifts the mean there a little even for
+    noise). Right: their preferred directions (mean vector angle, ROSE_BINS bins). Display only: sigma = circular
+    smoothing of the curves in bins (None = none, as plot_whole_tuning); upsample = curves drawn round through the
+    measured points (_round, this many points per bin; 1 = straight lines between the bins). fg = colour of the
+    axes, labels, titles and the mean: FG (white) for a black background, e.g. "black" for a white one."""
+    chosen = select_hd_cells(units, criterion, rank_by, top, min_value, light, max_second_peak)
+    fig = plt.figure(figsize=(13.5, 4.6))
+    _population_row(fig, 1, 0, chosen, "", normalise, sigma, upsample, fg)
+    fig.suptitle(f"HD cells over the whole recording ({light} time): "
+                 f"{_selection_text(criterion, top, rank_by, max_second_peak)}; {NORMALISE_LABELS[normalise]}",
+                 fontsize=9, color=fg)
+    fig.tight_layout(rect=(0, 0, 1, 0.93))   # room for the suptitle above the polar titles
+    return fig
+
+
+def plot_hd_conditions(conditions, criterion="hd_cell", rank_by="mvl", top=20, min_value=None, light="all",
+                       max_second_peak=None, normalise="peak", sigma=None, upsample=10, fg=FG):
+    """plot_hd_population per landmark condition: one row of the same three panels per condition of `conditions`
+    (= condition_tuning(...): each unit's curve pooled over the condition's periods it was tested in), shelters
+    first; the best units are picked within each condition (select_hd_cells, same arguments; default criterion
+    "hd_cell" = an HD cell in every period of the condition it was tested in). A unit can appear in several rows."""
+    names = sorted(conditions["condition"].unique(), key=lambda c: (not c.lower().startswith("shelter"), c))
+    fig = plt.figure(figsize=(13.5, 4.3 * len(names) + 0.4))
+    for row, name in enumerate(names):
+        mine = conditions[conditions["condition"] == name]
+        flag = criterion if criterion is None or isinstance(criterion, str) else criterion.loc[mine.index]
+        chosen = select_hd_cells(mine, flag, rank_by, top, min_value, light, max_second_peak)
+        _population_row(fig, len(names), row, chosen, f"{name}: ", normalise, sigma, upsample, fg)
+    fig.suptitle(f"HD cells per landmark condition ({light} time): "
+                 f"{_selection_text(criterion, top, rank_by, max_second_peak)}; {NORMALISE_LABELS[normalise]}",
+                 fontsize=9, color=fg)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.3 / (4.3 * len(names) + 0.4)))
     return fig
 
 
