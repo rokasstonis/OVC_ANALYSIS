@@ -66,8 +66,10 @@ df = q.to_pandas()                                         # fetch: to_pandas / 
   chunk) with `spike_times`. Each chunk's spikes come from one block, so overlapping blocks aren't double counted.
   A global unit only exists during the blocks it was matched in (`UnitMatching.Unit`: `block_start`, `block_end`);
   use those when computing rates over long periods (`unit_coverage()`).
-- **Unit labels.** `ovc_bombcell.BombcellLabel.Unit.bombcell_label` per block unit. Only Kilosort-`good` clusters
-  reached the database (sorting paramset 403 keeps `keep_good_only=True`).
+- **Unit labels.** `ovc_bombcell.BombcellLabel.Unit.bombcell_label` per block unit (`good`, `mua`, `noise`,
+  `non_soma`). Only Kilosort-`good` clusters reached the database (sorting paramset 403 keeps
+  `keep_good_only=True`). For filtering, a global unit that is `good` in any of its blocks counts as `good` in all of
+  them (`effective_label`, see `unit_labels()`); the stored labels are unchanged.
 - **Sound.** `ovc_behav.SoundStimulus.Event`: `stim_onset`, `stim_offset` (= onset + nominal duration from the
   sound file name; the sound card logs no stop event), `sound_index`, `sound_name`.
 - **Light.** `ovc_behav.LightPeriod.Period`: `light` / `dark` / `unknown` intervals from Environment LightEvents
@@ -90,7 +92,9 @@ df = q.to_pandas()                                         # fetch: to_pandas / 
 |---|---|
 | `connect()` | the schema namespace above |
 | `spikes_between(db, exp, start, end, labels=None)` | `{(shank, global_unit): datetime64 spike times}` in `[start, end)`; fetches only overlapping ephys chunks |
+| `spikes_in_windows(db, exp, windows, labels=None, by_insertion=False)` | the same for several `[(start, end), ...]` windows in one query; with `labels`, only those units' spike blobs are read |
 | `align(spikes, t0)` | the same with times in seconds relative to `t0` |
+| `unit_labels(db, exp)` | matched units per block with `bombcell_label` (stored) and `effective_label` |
 | `sound_events(db, exp)` | DataFrame of stimuli with `light_condition` at onset |
 | `presence_periods(db, exp, identity, position)` | DataFrame of presence periods (`occurrence` 1 = first time) |
 | `unit_coverage(db, exp)` | blocks each global unit was matched in |
@@ -100,8 +104,9 @@ df = q.to_pandas()                                         # fetch: to_pandas / 
 | `experiment_end(db, exp)` | end of the last behaviour chunk |
 | `tracked_seconds(coverage, unit, windows)` | time within `windows` that a unit's blocks cover (for rates) |
 
-`labels=["good"]` keeps a unit's spikes only from blocks where bombcell labels it good; `labels=None` keeps every
-matched unit.
+`labels=["good"]` keeps every global unit that bombcell labels good in at least one of its blocks, with its spikes
+from all its blocks; other labels (`"mua"`, `"non_soma"`, ...) select by the block's own label among the rest.
+`labels=None` keeps every matched unit.
 
 ## 6. Examples
 

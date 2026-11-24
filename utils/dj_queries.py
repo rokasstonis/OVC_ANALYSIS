@@ -10,6 +10,7 @@ datetime64[ns] arrays for spike times and behaviour.
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 # HDF5 file locking fails on the SMB-mounted dj_store ("NetCDF: HDF error" opening xarray values); reads only here
@@ -19,6 +20,9 @@ import numpy as np
 import pandas as pd
 
 SCHEMA_PREFIX = "aeon_foragingOVC_"
+GOOD = "good"
+GLOBAL_UNIT_KEY = ["subject", "insertion_number", "global_unit"]
+FETCH_THREADS = 16          # external blobs are one file each on the SMB share (~1.5 s per read): parallel is ~2x faster
 
 
 def connect(prefix=SCHEMA_PREFIX):
@@ -48,15 +52,26 @@ def _ts(t):
     return pd.Timestamp(t).tz_localize(None).to_pydatetime()
 
 
-def labelled_blocks(db, experiment_name, labels):
-    """Set of (block_start, electrode_group, global_unit) whose unit has one of `labels` in that block."""
+def unit_labels(db, experiment_name):
+    """Matched units per block with bombcell_label (as stored, per block) and effective_label: 'good' in every
+    block of a global unit that bombcell labels good in any of its blocks, otherwise the block's own label."""
     exp = {"experiment_name": experiment_name}
     units = pd.DataFrame((db.spike_sorting.UnitMatching.Unit & exp).proj("global_unit").to_dicts())
     lab = pd.DataFrame((db.bombcell.BombcellLabel.Unit & exp).proj("bombcell_label").to_dicts())
     if units.empty or lab.empty:
-        return set()
-    units = units.merge(lab, on=[c for c in units.columns if c in lab.columns])
-    units = units[units["bombcell_label"].isin(labels)]
+        return pd.DataFrame(columns=["block_start", "electrode_group", "global_unit", "bombcell_label",
+                                     "effective_label"])
+    units = units.merge(lab, on=[c for c in units.columns if c in lab.columns], how="left")
+    good = units.groupby(GLOBAL_UNIT_KEY)["bombcell_label"].transform(lambda s: (s == GOOD).any())
+    units["effective_label"] = units["bombcell_label"].mask(good, GOOD)
+    return units
+
+
+def labelled_blocks(db, experiment_name, labels):
+    """Set of (block_start, electrode_group, global_unit) whose unit's effective label (see unit_labels) is one of
+    `labels`; for ["good"], every block of a global unit that is good in any block."""
+    units = unit_labels(db, experiment_name)
+    units = units[units["effective_label"].isin(labels)]
     return set(zip(units["block_start"], units["electrode_group"], units["global_unit"]))
 
 
@@ -65,28 +80,70 @@ def spikes_between(db, experiment_name, start, end, labels=None):
 
     Returns {(electrode_group, global_unit): datetime64[ns] array}, sorted. Each ephys chunk's spikes
     come from the one block that owns it, so block overlaps are not double counted. With `labels`
-    (bombcell, e.g. ["good"]) a unit's spikes are kept only from blocks where it has one of them.
+    (bombcell, e.g. ["good"]) a unit's spikes are kept only from blocks where its effective label is one
+    of them; a global unit good in any block is good in all of them (unit_labels).
     Only the ephys chunks overlapping [start, end] are fetched.
     """
+    return spikes_in_windows(db, experiment_name, [(start, end)], labels)
+
+
+def merge_windows(windows):
+    """[(start, end), ...] -> sorted, non-overlapping (starts, ends) datetime64[ns] arrays."""
+    w = sorted((np.datetime64(_ts(a), "ns"), np.datetime64(_ts(b), "ns")) for a, b in windows)
+    merged = [list(w[0])] if w else []
+    for a, b in w[1:]:
+        if a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return (np.array([m[0] for m in merged], dtype="datetime64[ns]"),
+            np.array([m[1] for m in merged], dtype="datetime64[ns]"))
+
+
+def spikes_in_windows(db, experiment_name, windows, labels=None, by_insertion=False):
+    """Spike times of matched (global) units within any of `windows` [(start, end), ...], as spikes_between.
+
+    Returns {(electrode_group, global_unit): datetime64[ns] array}, or keyed (insertion_number, electrode_group,
+    global_unit) with by_insertion. Spike times are external blobs (one file per unit and ephys chunk), so only the
+    ephys chunks overlapping a window are fetched, and with `labels` only the global units that carry one of them
+    in some block (selected in the query, before any blob is read). The files are read FETCH_THREADS at a time.
+    """
+    from datajoint.codecs import decode_attribute
+
     exp = {"experiment_name": experiment_name}
-    start, end = _ts(start), _ts(end)
-    chunk_starts = (
-        db.ephys.EphysChunk & exp & f"chunk_start <= '{end}'" & f"chunk_end >= '{start}'"
-    ).to_arrays("chunk_start")
+    starts, ends = merge_windows(windows)
+    if not len(starts):
+        return {}
+    overlap = [f"chunk_start <= '{_ts(b)}' AND chunk_end >= '{_ts(a)}'" for a, b in zip(starts, ends)]
+    chunk_starts = np.unique((db.ephys.EphysChunk & exp & overlap).to_arrays("chunk_start"))
     if len(chunk_starts) == 0:
         return {}
-    allowed = labelled_blocks(db, experiment_name, labels) if labels else None
-    rows = (
-        db.spike_sorting.UnitMatching.Spikes & exp & [{"chunk_start": c} for c in chunk_starts]
-    ).proj("spike_times").to_dicts()
-    lo, hi = np.datetime64(start, "ns"), np.datetime64(end, "ns")
+    q = db.spike_sorting.UnitMatching.Spikes & exp & [{"chunk_start": c} for c in chunk_starts]
+    allowed = None
+    if labels:
+        units = unit_labels(db, experiment_name)
+        units = units[units["effective_label"].isin(labels)]
+        if units.empty:
+            return {}
+        allowed = set(zip(units["block_start"], units["electrode_group"], units["global_unit"]))
+        q = q & units[GLOBAL_UNIT_KEY].drop_duplicates().to_dict("records")
+    q = q.proj("spike_times")
+    decode = lambda name, value: decode_attribute(q.heading[name], value, False, connection=q.connection)
+    rows = []
+    for raw in q.cursor(as_dict=True):  # keys and blob metadata only; no file is read yet
+        r = {k: decode(k, v) for k, v in raw.items() if k != "spike_times"}
+        if allowed is None or (r["block_start"], r["electrode_group"], r["global_unit"]) in allowed:
+            rows.append((r, raw["spike_times"]))
+    with ThreadPoolExecutor(FETCH_THREADS) as pool:
+        blobs = list(pool.map(lambda row: decode("spike_times", row[1]), rows))
     out = {}
-    for r in rows:
-        if allowed is not None and (r["block_start"], r["electrode_group"], r["global_unit"]) not in allowed:
-            continue
-        t = np.asarray(r["spike_times"], dtype="datetime64[ns]")
-        t = t[(t >= lo) & (t < hi)]
+    for (r, _), spike_times in zip(rows, blobs):
+        t = np.asarray(spike_times, dtype="datetime64[ns]")
+        i = np.searchsorted(starts, t, side="right") - 1
+        t = t[(i >= 0) & (t < ends[np.clip(i, 0, None)])]
         key = (r["electrode_group"], int(r["global_unit"]))
+        if by_insertion:
+            key = (int(r["insertion_number"]),) + key
         out[key] = np.concatenate([out[key], t]) if key in out else t
     return {k: np.sort(v) for k, v in sorted(out.items())}
 
