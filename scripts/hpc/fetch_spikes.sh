@@ -5,9 +5,10 @@
 # settings at the top of that file: EXPERIMENT_NAME, PARAMSET_ID, BLOCK).
 #
 # Spike blobs are read straight from Ceph here instead of through the SMB
-# gateway. The result is one file, results/spikes/<experiment>__ps<id>__good.pkl;
-# copy it to the laptop's OVC_ANALYSIS and load it with pd.read_pickle:
-#   rsync -av hpc-gw2:<HPC OVC_ANALYSIS>/results/spikes/ results/spikes/
+# gateway. The result is one file, results/spikes/<experiment>__ps<id>__good.pkl
+# (on branco when run from the AEON_OVC submodule, so visible from the laptop's
+# /Volumes/branco mount); load it with pd.read_pickle.
+# Full workflow (settings, pulling, copying back): scripts/fetching/README.md
 #
 # Usage (from the repo root on hpc-gw2, after `module load uv && uv sync` and
 # copying .secrets/ next to datajoint.json):

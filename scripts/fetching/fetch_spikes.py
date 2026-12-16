@@ -40,7 +40,7 @@ from utils.dj_queries import connect  # noqa: E402
 # --------------------------------------------------------------------------
 # Settings
 # --------------------------------------------------------------------------
-EXPERIMENT_NAME = "ProjectAeonOVC-2026-08-31_001"
+EXPERIMENT_NAME = "ProjectAeonOVC-2026-09-14_001"
 PARAMSET_ID = 405  # spike sorting paramset
 # None = all blocks, or a block folder name (as under ephys_blocks/, same as BLOCK in step03 in AEON_OVC),
 # or a list of them, e.g. ["2026-09-14T16-35-05_2026-09-15T21-35-05", "2026-09-15T15-35-05_2026-09-16T20-35-05"]
